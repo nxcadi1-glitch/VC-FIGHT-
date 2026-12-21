@@ -63,13 +63,16 @@ logging.getLogger("pytgcalls").setLevel(logging.WARNING)
 logging.getLogger("ntgcalls").setLevel(logging.WARNING)
 
 # ==================== AUDIO SETTINGS ====================
+AUDIO_VER = 3           # bump when defaults change so old saved settings don't override them
+
 DEFAULT_AUDIO = {
-    "volume": 130,      # % loudness (100 = unchanged)
-    "clarity": 4,       # dB presence boost + mud cut + rumble filter (0 = off)
+    "volume": 170,      # % loudness on top of Auto Loudness (100 = unchanged)
+    "agc": 4,           # Auto Loudness 0 off .. 5 loudest: lifts quiet voices to one strong level
+    "clarity": 5,       # dB presence boost + mud cut + rumble filter (0 = off)
     "denoise": 1,       # 0 off, 1 light, 2 medium, 3 strong noise gate
     "compress": 3,      # 0 off .. 5 strongest (evens out loudness)
     "bass": 0,          # dB
-    "treble": 0,        # dB
+    "treble": 2,        # dB
     "limiter": True,    # clean peak limiter (no crackle at high volume)
     "echo": 0,          # 0-100 (0 = off)
     "echo_delay": 120,  # ms
@@ -81,6 +84,7 @@ DEFAULT_AUDIO = {
 # name -> (min, max, step, unit, label)
 AUDIO_LIMITS = {
     "volume": (0, 600, 10, "%", "🔊 Loudness"),
+    "agc": (0, 5, 1, "", "🤖 Auto Loudness"),
     "clarity": (0, 10, 1, " dB", "🎙 Clarity"),
     "denoise": (0, 3, 1, "", "🧹 Denoise"),
     "compress": (0, 5, 1, "", "📈 Compressor"),
@@ -94,18 +98,19 @@ AUDIO_LIMITS = {
 }
 
 PRESETS = {
-    "clear": ("🎙 Clear Voice", {"volume": 140, "clarity": 5, "denoise": 2, "compress": 3,
+    "clear": ("🎙 Clear Voice", {"volume": 170, "agc": 4, "clarity": 5, "denoise": 2, "compress": 3,
                                   "bass": 0, "treble": 2, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
-    "loud": ("🔊 Loud", {"volume": 220, "clarity": 5, "denoise": 1, "compress": 4,
+    "loud": ("🔊 Loud", {"volume": 250, "agc": 5, "clarity": 6, "denoise": 1, "compress": 4,
                           "bass": 3, "treble": 3, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
-    "extreme": ("🔥 Extreme", {"volume": 350, "clarity": 6, "denoise": 1, "compress": 5,
+    "extreme": ("🔥 Extreme", {"volume": 380, "agc": 5, "clarity": 6, "denoise": 1, "compress": 5,
                                 "bass": 5, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 10, "width": 0}),
-    "bass": ("🎸 Bass Boost", {"volume": 170, "clarity": 3, "denoise": 1, "compress": 3,
+    "bass": ("🎸 Bass Boost", {"volume": 190, "agc": 4, "clarity": 3, "denoise": 1, "compress": 3,
                                 "bass": 10, "treble": 1, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
-    "hall": ("🏛 Echo Hall", {"volume": 150, "clarity": 4, "denoise": 1, "compress": 3,
+    "hall": ("🏛 Echo Hall", {"volume": 175, "agc": 4, "clarity": 4, "denoise": 1, "compress": 3,
                                "bass": 1, "treble": 1, "echo": 25, "echo_delay": 180, "reverb": 35,
                                "overdrive": 0, "width": 40}),
-    "flat": ("♻️ Flat / Reset", dict(DEFAULT_AUDIO, volume=100, clarity=0, denoise=0, compress=0)),
+    "flat": ("♻️ Flat / Reset", dict(DEFAULT_AUDIO, volume=100, agc=0, clarity=0, denoise=0, compress=0,
+                                      bass=0, treble=0)),
 }
 
 audio_config: Dict = dict(DEFAULT_AUDIO)
@@ -192,7 +197,7 @@ class RingDelay:
 class AudioProcessor:
     """
     Stateful pipeline - one instance per account stream.
-    Order: mix -> EQ/clarity -> denoise -> compress -> volume -> drive -> echo/reverb -> width -> limiter
+    Order: mix -> EQ/clarity -> denoise -> auto-loudness -> compress -> volume -> drive -> echo/reverb -> width -> limiter
     """
 
     COMB_MS = (29.7, 37.1, 41.1, 43.7)
@@ -208,6 +213,8 @@ class AudioProcessor:
         self._zi = None
         self.gate_gain = 1.0
         self.comp_gain = 1.0
+        self.agc_p = None
+        self.agc_db = 0.0
         self.lim_gain = 1.0
         self.vol_prev = None
         self.echo_line: Optional[RingDelay] = None
@@ -250,6 +257,23 @@ class AudioProcessor:
         new = prev + (target - prev) * (0.7 if target > prev else 0.12)   # open fast, close slow
         self.gate_gain = new
         return x * ramp(prev, new, len(x))
+
+    def _agc(self, x: np.ndarray, level: int) -> np.ndarray:
+        """Auto Loudness: lifts quiet voices (and tames loud ones) to one steady strong level.
+        Never boosts silence/noise - the gain is held while nobody is speaking."""
+        if level <= 0:
+            self.agc_db = 0.0
+            self.agc_p = None
+            return x
+        target = (None, -22.0, -20.0, -18.0, -16.0, -14.0)[level]
+        p = float(np.mean(np.square(x)))
+        self.agc_p = p if self.agc_p is None else 0.6 * self.agc_p + 0.4 * p
+        rms_db = 10.0 * math.log10(max(self.agc_p, 1e-9)) - 90.31      # dBFS (20*log10(32768))
+        prev_db = self.agc_db
+        if rms_db > -52.0:                                              # speech present
+            desired = max(-9.0, min(30.0, target - rms_db))
+            self.agc_db += (desired - prev_db) * (0.5 if desired < prev_db else 0.07)   # fast down, slow up
+        return x * ramp(10 ** (prev_db / 20.0), 10 ** (self.agc_db / 20.0), len(x))
 
     def _compress(self, x: np.ndarray, strength: int) -> np.ndarray:
         if strength <= 0:
@@ -342,6 +366,7 @@ class AudioProcessor:
 
         x = self._eq(x, c)
         x = self._gate(x, int(c["denoise"]))
+        x = self._agc(x, int(c["agc"]))
         x = self._compress(x, int(c["compress"]))
         x = self._volume(x, c["volume"])
         x = self._drive(x, c["overdrive"])
@@ -400,6 +425,7 @@ bot_app = Client("bot_v8", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN
 BOT_START = time.time()
 approved_users: set = set()
 default_source: int = DEFAULT_SOURCE
+panel_video: Dict = {"file_id": None, "kind": "video", "spoiler": False}   # banner shown on every panel
 
 
 # ==================== PERSISTENCE (MongoDB or files) ====================
@@ -513,6 +539,8 @@ def save_state():
             "approved": sorted(approved_users),
             "default_source": default_source,
             "audio": dict(audio_config),
+            "audio_ver": AUDIO_VER,
+            "video": dict(panel_video),
         })
     except Exception as e:
         logger.error(f"save_state: {e}")
@@ -526,9 +554,12 @@ def load_state():
             return
         approved_users.update(int(x) for x in d.get("approved", []))
         default_source = int(d.get("default_source") or default_source or 0)
-        for k, v in (d.get("audio") or {}).items():
-            if k in audio_config:
-                audio_config[k] = v
+        if d.get("audio_ver") == AUDIO_VER:          # older saved audio settings are dropped on purpose
+            for k, v in (d.get("audio") or {}).items():
+                if k in audio_config:
+                    audio_config[k] = v
+        if isinstance(d.get("video"), dict):
+            panel_video.update(d["video"])
     except Exception as e:
         logger.error(f"load_state: {e}")
 
@@ -957,11 +988,15 @@ def uptime() -> str:
     return (f"{d}d " if d else "") + (f"{h}h " if h or d else "") + f"{m}m {sec}s"
 
 
-LINE = "━━━━━━━━━━━━━━━━━━"
+LINE = "▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬"
 
 
 def allowed(uid: int) -> bool:
     return uid == OWNER_ID or uid in approved_users
+
+
+def plain_len(text: str) -> int:
+    return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
 
 
 def note_html(note: Optional[str]) -> str:
@@ -972,14 +1007,17 @@ def note_html(note: Optional[str]) -> str:
 def screen_home(uid: int, note: Optional[str] = None):
     accs = visible_accounts(uid)
     c = audio_config
+    live, online = sum(a.live for a in accs), sum(a.online for a in accs)
+    dot = "🟢" if live else ("🟡" if online else "🔴")
     text = (
         "🎧 <b>AUDIO FORWARDER PRO</b>\n" + LINE + "\n" + note_html(note) +
-        f"👥 <b>Accounts</b>   {len(accs)} total · {sum(a.online for a in accs)} online · {sum(a.live for a in accs)} live\n"
-        f"📡 <b>Default source</b>   <code>{default_source or 'not set'}</code>\n"
-        f"🔊 <b>Loudness</b>   {c['volume']}%  {bar(c['volume'], 0, 600)}\n"
-        f"🎙 Clarity <b>{c['clarity']}</b> dB  ·  🧹 Denoise <b>{c['denoise']}</b>  ·  📈 Comp <b>{c['compress']}</b>\n"
-        f"⏱ <b>Uptime</b>   {uptime()}\n" + LINE + "\n"
-        "Pick an option below 👇"
+        f"{dot} <b>{live}</b> live  ·  <b>{online}</b> online  ·  <b>{len(accs)}</b> accounts\n"
+        f"📡 Source   <code>{default_source or 'not set'}</code>\n\n"
+        f"🔊 <b>Sound</b>   Volume {c['volume']}%  ·  Auto-Loud {c['agc']}/5\n"
+        f"{bar(c['volume'], 0, 600, 14)}\n"
+        f"🎙 Clarity {c['clarity']} dB  ·  🧹 Denoise {c['denoise']}  ·  📈 Comp {c['compress']}\n"
+        f"⏱ Uptime   {uptime()}\n" + LINE + "\n"
+        "<i>Voice is already tuned loud + clear.</i>"
     )
     rows = [
         [B("▶️ Start All", "go:start", "g"), B("⏹ Stop All", "go:stop", "r")],
@@ -988,7 +1026,27 @@ def screen_home(uid: int, note: Optional[str] = None):
         [B("📊 Status", "st", "b"), B("❓ Help", "help", "b")],
     ]
     if uid == OWNER_ID:
-        rows.append([B("👮 Users", "us:list", "b"), B("🔄 Restart", "rs", "r")])
+        rows.append([B("👮 Users", "us:list", "b"), B("🎬 Panel Video", "vd:menu", "b")])
+        rows.append([B("🔄 Restart Bot", "rs", "r")])
+    return text, K(*rows)
+
+
+def screen_video(note: Optional[str] = None):
+    has = bool(panel_video.get("file_id"))
+    sp = bool(panel_video.get("spoiler"))
+    text = (
+        "🎬 <b>PANEL VIDEO</b>\n" + LINE + "\n" + note_html(note) +
+        f"📹 Video   {'✅ set' if has else '❌ not set'}\n"
+        f"🙈 Hide (spoiler)   <b>{'ON' if sp else 'OFF'}</b>\n\n"
+        "The video plays at the top of every panel.\n"
+        "With <b>Hide</b> ON it stays blurred until someone taps it.\n" + LINE + "\n"
+        "Tap <b>Set video</b>, then send a video or GIF here."
+    )
+    rows = [[B("📤 Change video" if has else "📤 Set video", "vd:set", "g")]]
+    if has:
+        rows.append([B(f"🙈 Hide: {'ON' if sp else 'OFF'}", "vd:spoiler", "g" if sp else "b"),
+                     B("🗑 Remove", "vd:del", "r")])
+    rows.append([B("🏠 Home", "home", "b")])
     return text, K(*rows)
 
 
@@ -1045,7 +1103,7 @@ def screen_account(a: Account, note: Optional[str] = None):
 
 
 AUDIO_PAGES = {
-    "voice": ("🎙 Voice", ["volume", "clarity", "denoise", "compress"]),
+    "voice": ("🎙 Voice", ["volume", "agc", "clarity", "denoise", "compress"]),
     "tone": ("🎼 Tone", ["bass", "treble", "width"]),
     "fx": ("🌀 Effects", ["echo", "echo_delay", "reverb", "overdrive"]),
 }
@@ -1077,7 +1135,7 @@ def screen_presets(note: Optional[str] = None):
     text = ("🎯 <b>PRESETS</b>\n" + LINE + "\n" + note_html(note) +
             "🎙 <b>Clear Voice</b> - cleanest speech\n🔊 <b>Loud</b> - strong and clear\n"
             "🔥 <b>Extreme</b> - maximum loudness, still limited\n🎸 <b>Bass Boost</b> · 🏛 <b>Echo Hall</b>\n"
-            "♻️ <b>Flat</b> - no processing\n" + LINE + "\nTap one to apply it to all accounts instantly.")
+            "♻️ <b>Flat</b> - no processing\n" + LINE + "\nThe default is already loud + clear.\nTap one to apply it to all accounts instantly.")
     cols = {"clear": "g", "loud": "b", "extreme": "r", "bass": "b", "hall": "b", "flat": "r"}
     btns = [B(PRESETS[k][0], f"pr:{k}", cols[k]) for k in PRESETS]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
@@ -1088,9 +1146,11 @@ def screen_presets(note: Optional[str] = None):
 def screen_status(uid: int):
     accs = visible_accounts(uid)
     lines = []
-    for a in accs:
+    for a in accs[:10]:
         lines.append(f"{a.state_icon} <b>{esc(a.label)}</b>  src <code>{a.source or '-'}</code>  "
                      f"→ {len(a.joined)}/{len(a.targets)}{'  🔇' if a.muted else ''}")
+    if len(accs) > 10:
+        lines.append(f"… +{len(accs) - 10} more")
     text = ("📊 <b>STATUS</b>\n" + LINE + "\n" + ("\n".join(lines) if lines else "No accounts.") + "\n" + LINE + "\n"
             f"⏱ Uptime   {uptime()}\n🎛 DSP engine   {'✅ full (scipy)' if SCIPY_OK else '⚠️ basic - pip install scipy'}\n"
             f"🔊 Sample rate   {SAMPLE_RATE} Hz · {CHANNELS} ch")
@@ -1114,7 +1174,7 @@ def screen_help():
 async def screen_users(client):
     lines = []
     rows = []
-    for u in sorted(approved_users):
+    for u in sorted(approved_users)[:10]:
         try:
             usr = await client.get_users(u)
             name = esc(usr.first_name or "User") + (f" (@{usr.username})" if usr.username else "")
@@ -1133,18 +1193,67 @@ async def screen_users(client):
 PENDING: Dict[int, dict] = {}
 
 
+MEDIA_MSGS: set = set()          # (chat_id, message_id) of panels that carry the video
+
+
+async def send_panel(client, chat_id: int, screen):
+    """Send a fresh panel - with the video banner if one is set."""
+    text, kb = screen
+    fid = panel_video.get("file_id")
+    if fid and plain_len(text) <= 1000:
+        send = client.send_animation if panel_video.get("kind") == "animation" else client.send_video
+        try:
+            try:
+                msg = await send(chat_id, fid, caption=text, reply_markup=kb,
+                                 has_spoiler=bool(panel_video.get("spoiler")))
+            except TypeError:                      # library without has_spoiler
+                msg = await send(chat_id, fid, caption=text, reply_markup=kb)
+            if len(MEDIA_MSGS) > 2000:
+                MEDIA_MSGS.clear()
+            MEDIA_MSGS.add((chat_id, msg.id))
+            return msg
+        except Exception as e:
+            logger.warning(f"panel video could not be sent, using text panel: {e}")
+    return await client.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+
+
+async def replace_panel(client, cb, screen):
+    """Spoiler / video changes need a new message: send it, then remove the old one."""
+    await send_panel(client, cb.message.chat.id, screen)
+    try:
+        await client.delete_messages(cb.message.chat.id, cb.message.id)
+    except Exception:
+        pass
+    MEDIA_MSGS.discard((cb.message.chat.id, cb.message.id))
+
+
 async def edit_ui(client, chat_id: int, mid: int, screen):
     text, kb = screen
-    try:
-        await client.edit_message_text(chat_id, mid, text, reply_markup=kb, disable_web_page_preview=True)
-    except MessageNotModified:
-        pass
-    except Exception as e:
-        logger.debug(f"edit_ui fallback: {e}")
+    key = (chat_id, mid)
+    order = ("caption", "text") if key in MEDIA_MSGS else ("text", "caption")
+    for mode in order:
         try:
-            await client.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
-        except Exception:
-            pass
+            if mode == "text":
+                await client.edit_message_text(chat_id, mid, text, reply_markup=kb, disable_web_page_preview=True)
+            else:
+                await client.edit_message_caption(chat_id, mid, text, reply_markup=kb)
+                MEDIA_MSGS.add(key)
+            return
+        except MessageNotModified:
+            return
+        except Exception as e:
+            if "TOO_LONG" in str(e).upper() or "TOO LONG" in str(e).upper():
+                try:                              # video caption is limited: fall back to a text panel
+                    await client.delete_messages(chat_id, mid)
+                except Exception:
+                    pass
+                MEDIA_MSGS.discard(key)
+                break
+            logger.debug(f"edit_ui {mode} failed: {e}")
+    try:
+        await client.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+    except Exception:
+        pass
 
 
 async def ask(client, cb: CallbackQuery, kind: str, prompt: str, back: str, **extra):
@@ -1190,8 +1299,7 @@ async def cmd_start(client, m: Message):
     if not allowed(uid):
         await m.reply(f"⛔ <b>Private bot</b>\nYour ID: <code>{uid}</code>\nSend this ID to the owner to get access.")
         return
-    text, kb = screen_home(uid)
-    await m.reply(text, reply_markup=kb)
+    await send_panel(client, m.chat.id, screen_home(uid))
 
 
 @bot_app.on_message(filters.command("cancel") & filters.private & auth)
@@ -1199,8 +1307,7 @@ async def cmd_cancel(client, m: Message):
     uid = m.from_user.id
     PENDING.pop(uid, None)
     await login_cancel(uid)
-    text, kb = screen_home(uid, "✖️ Cancelled")
-    await m.reply(text, reply_markup=kb)
+    await send_panel(client, m.chat.id, screen_home(uid, "✖️ Cancelled"))
 
 
 @bot_app.on_message(filters.command("approve") & filters.user(OWNER_ID))
@@ -1419,6 +1526,26 @@ async def route(client, cb: CallbackQuery, data: str):
                              "👮 <b>APPROVE USER</b>\n" + LINE + "\nSend the user's numeric Telegram ID.\n"
                              "(They can get it by sending /start to this bot.)", "us:list")
 
+    # ---- panel video (owner) ----
+    if head == "vd" and uid == OWNER_ID:
+        sub = parts[1]
+        if sub == "menu":
+            return await show(screen_video())
+        if sub == "set":
+            return await ask(client, cb, "set_video",
+                             "🎬 <b>SET PANEL VIDEO</b>\n" + LINE + "\nSend a <b>video</b> or <b>GIF</b> now.\n"
+                             "It will play at the top of every panel.", "vd:menu")
+        if sub == "spoiler":
+            panel_video["spoiler"] = not panel_video.get("spoiler")
+            save_state()
+            await ans(cb, "🙈 Hide ON" if panel_video["spoiler"] else "Hide OFF")
+            return await replace_panel(client, cb, screen_video())
+        if sub == "del":
+            panel_video.update(file_id=None, spoiler=False)
+            save_state()
+            await ans(cb, "🗑 Video removed")
+            return await replace_panel(client, cb, screen_video("🗑 Video removed."))
+
     # ---- restart (owner) ----
     if head == "rs" and uid == OWNER_ID:
         if len(parts) == 1:
@@ -1558,6 +1685,9 @@ async def on_text(client, m: Message):
         verb = "🎯 Target added" if kind == "target_all" else "📡 Source set"
         return await ui(screen_home(uid, await summarize(results, verb)))
 
+    if kind == "set_video":
+        return await ui(("❌ Please send a <b>video</b> or <b>GIF</b> file, not text.", cancel_kb))
+
     # ---------- users / audio ----------
     if kind == "approve_user":
         PENDING.pop(uid, None)
@@ -1579,6 +1709,26 @@ async def on_text(client, m: Message):
         PENDING.pop(uid, None)
         page = next((k for k, (_, ps) in AUDIO_PAGES.items() if param in ps), "voice")
         return await ui(screen_audio(page, f"✅ {AUDIO_LIMITS[param][4]} set to <b>{audio_config[param]}</b>"))
+
+
+@bot_app.on_message(filters.private & (filters.video | filters.animation) & auth)
+async def on_media(client, m: Message):
+    uid = m.from_user.id
+    p = PENDING.get(uid)
+    if not p or p.get("kind") != "set_video" or uid != OWNER_ID:
+        return
+    media = m.video or m.animation
+    if media is None:
+        return
+    panel_video.update(file_id=media.file_id, kind="video" if m.video else "animation")
+    save_state()
+    PENDING.pop(uid, None)
+    await send_panel(client, m.chat.id, screen_video("✅ Video saved - it now shows on every panel."))
+    try:
+        await client.delete_messages(p["chat"], p["mid"])        # remove the old prompt
+    except Exception:
+        pass
+    MEDIA_MSGS.discard((p["chat"], p["mid"]))
 
 
 async def finish_login(ui, uid: int, acc: Account):
