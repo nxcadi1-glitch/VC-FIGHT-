@@ -437,7 +437,7 @@ def mix_frames(frames) -> Optional[np.ndarray]:
 
 # ==================== TELEGRAM LIBS ====================
 from pyrogram import Client, filters
-from pyrogram.enums import ParseMode
+from pyrogram.enums import ChatType, ParseMode
 from pyrogram.errors import (
     ApiIdInvalid,
     BadRequest,
@@ -467,6 +467,7 @@ bot_app = Client("bot_v8", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN
                  parse_mode=ParseMode.HTML, workdir=DATA_DIR, in_memory=bool(MONGO_URI))
 
 BOT_START = time.time()
+BOT_USERNAME = ""                 # filled in main() - used for the "open private chat" button in groups
 approved_users: set = set()
 default_source: int = DEFAULT_SOURCE
 panel_video: Dict = {"file_id": None, "kind": "video", "spoiler": False}   # banner shown on every panel
@@ -1048,11 +1049,12 @@ def note_html(note: Optional[str]) -> str:
 
 
 # ==================== SCREENS ====================
-def screen_home(uid: int, note: Optional[str] = None):
+def screen_home(uid: int, note: Optional[str] = None, chat=None):
     accs = visible_accounts(uid)
     c = audio_config
     live, online = sum(a.live for a in accs), sum(a.online for a in accs)
     dot = "🟢" if live else ("🟡" if online else "🔴")
+    in_group = chat is not None and getattr(chat, "type", None) != ChatType.PRIVATE
     text = (
         "🎧 <b>AUDIO FORWARDER PRO</b>\n" + LINE + "\n" + note_html(note) +
         f"{dot} <b>{live}</b> live  ·  <b>{online}</b> online  ·  <b>{len(accs)}</b> accounts\n"
@@ -1061,9 +1063,13 @@ def screen_home(uid: int, note: Optional[str] = None):
         f"{bar(c['volume'], 0, 1000, 14)}\n"
         f"🎙 Clarity {c['clarity']} dB  ·  🧹 Denoise {c['denoise']}  ·  📈 Comp {c['compress']}\n"
         f"⏱ Uptime   {uptime()}\n" + LINE + "\n"
-        "<i>Voice is already tuned loud + clear.</i>"
+        + (f"💬 <b>This group</b>   <code>{chat.id}</code>\n" if in_group else "")
+        + "<i>Voice is already tuned loud + clear.</i>"
     )
-    rows = [
+    rows = []
+    if in_group:
+        rows.append([B("📡 This group = Source", "cg:s", "g"), B("🎯 This group = Target", "cg:t", "g")])
+    rows += [
         [B("▶️ Start All", "go:start", "g"), B("⏹ Stop All", "go:stop", "r")],
         [B("👥 Accounts", "ac:list", "b"), B("🎚 Audio Studio", "au:p:voice", "b")],
         [B("🎯 Presets", "pr:menu", "b"), B("📡 Set Source", "src:all", "b")],
@@ -1210,7 +1216,10 @@ def screen_help():
         "3️⃣ Open an account → <b>➕ Add Target</b> (group id, @username or invite link).\n\n"
         "4️⃣ Tap <b>▶️ Go Live</b>. Each account records the source and forwards the audio to its targets.\n\n"
         "💡 Every account must be a member of its groups and the voice chats must be running.\n"
-        "🎙 Best clarity: <b>Presets → Clear Voice</b>. Maximum volume: <b>Presets → Extreme</b>."
+        "🎙 Best clarity: <b>Presets → Clear Voice</b>. Maximum volume: <b>Presets → Extreme</b>.\n"
+        "💬 <b>Works in groups too</b> - add the bot to a group, send <code>/start</code> there and use the same "
+        "buttons. When the bot asks for a value in a group, <b>reply to its message</b>. "
+        "Phone login stays in the private chat only."
     )
     return text, K([B("👥 Accounts", "ac:list", "b"), B("🏠 Home", "home", "b")])
 
@@ -1234,7 +1243,12 @@ async def screen_users(client):
 
 
 # ==================== PENDING TEXT INPUT ====================
-PENDING: Dict[int, dict] = {}
+# key = (user_id, chat_id)  ->  the same user can have a prompt open in private and in a group at once
+PENDING: Dict[tuple, dict] = {}
+
+
+def pkey(uid: int, chat_id: int) -> tuple:
+    return (int(uid), int(chat_id))
 
 
 MEDIA_MSGS: set = set()          # (chat_id, message_id) of panels that carry the video
@@ -1302,10 +1316,14 @@ async def edit_ui(client, chat_id: int, mid: int, screen):
 
 async def ask(client, cb: CallbackQuery, kind: str, prompt: str, back: str, **extra):
     uid = cb.from_user.id
-    PENDING[uid] = {"kind": kind, "chat": cb.message.chat.id, "mid": cb.message.id,
-                    "back": back, "ts": time.time(), **extra}
-    await edit_ui(client, cb.message.chat.id, cb.message.id,
-                  (prompt + "\n\n<i>Send /cancel or tap Cancel to abort.</i>", K([B("✖️ Cancel", "cx", "r")])))
+    chat_id = cb.message.chat.id
+    in_group = cb.message.chat.type != ChatType.PRIVATE
+    PENDING[pkey(uid, chat_id)] = {"kind": kind, "chat": chat_id, "mid": cb.message.id,
+                                   "back": back, "ts": time.time(), "group": in_group, **extra}
+    hint = ("↩️ <b>Reply to this message</b> with the value.\nTap Cancel to abort." if in_group
+            else "Send /cancel or tap Cancel to abort.")
+    await edit_ui(client, chat_id, cb.message.id,
+                  (prompt + f"\n\n<i>{hint}</i>", K([B("✖️ Cancel", "cx", "r")])))
 
 
 _ANSWERED: set = set()
@@ -1331,27 +1349,37 @@ auth = filters.create(_auth)
 
 
 async def _has_pending(_, __, m):
-    return bool(m.from_user and m.text and m.from_user.id in PENDING and not m.text.startswith("/"))
+    if not (m.from_user and m.text) or m.text.startswith("/"):
+        return False
+    p = PENDING.get(pkey(m.from_user.id, m.chat.id))
+    if not p:
+        return False
+    if m.chat.type != ChatType.PRIVATE:
+        # In a group only an explicit reply to the bot's own prompt is taken as input.
+        # (works even with BotFather privacy mode ON, and never swallows normal group chat)
+        return bool(m.reply_to_message and m.reply_to_message.id == p.get("mid"))
+    return True
 
 has_pending = filters.create(_has_pending)
 
 
 # ==================== COMMANDS ====================
-@bot_app.on_message(filters.command(["start", "menu", "panel"]) & filters.private)
+@bot_app.on_message(filters.command(["start", "menu", "panel"]))
 async def cmd_start(client, m: Message):
     uid = m.from_user.id
     if not allowed(uid):
-        await m.reply(f"⛔ <b>Private bot</b>\nYour ID: <code>{uid}</code>\nSend this ID to the owner to get access.")
+        if m.chat.type == ChatType.PRIVATE:      # greetings are answered in groups by staying quiet
+            await m.reply(f"⛔ <b>Private bot</b>\nYour ID: <code>{uid}</code>\nSend this ID to the owner to get access.")
         return
-    await send_panel(client, m.chat.id, screen_home(uid))
+    await send_panel(client, m.chat.id, screen_home(uid, chat=m.chat))
 
 
-@bot_app.on_message(filters.command("cancel") & filters.private & auth)
+@bot_app.on_message(filters.command("cancel") & auth)
 async def cmd_cancel(client, m: Message):
     uid = m.from_user.id
-    PENDING.pop(uid, None)
+    PENDING.pop(pkey(uid, m.chat.id), None)
     await login_cancel(uid)
-    await send_panel(client, m.chat.id, screen_home(uid, "✖️ Cancelled"))
+    await send_panel(client, m.chat.id, screen_home(uid, "✖️ Cancelled", chat=m.chat))
 
 
 @bot_app.on_message(filters.command("approve") & filters.user(OWNER_ID))
@@ -1409,10 +1437,12 @@ async def on_callback(client, cb: CallbackQuery):
 
 
 async def route(client, cb: CallbackQuery, data: str):
+    global default_source
     uid = cb.from_user.id
     msg = cb.message
     parts = data.split(":")
     head = parts[0]
+    in_group = msg.chat.type != ChatType.PRIVATE
 
     async def show(screen):
         await edit_ui(client, msg.chat.id, msg.id, screen)
@@ -1420,7 +1450,7 @@ async def route(client, cb: CallbackQuery, data: str):
     if head == "noop":
         return
     if head == "home":
-        return await show(screen_home(uid))
+        return await show(screen_home(uid, chat=msg.chat))
     if head == "help":
         return await show(screen_help())
     if head == "st":
@@ -1428,10 +1458,44 @@ async def route(client, cb: CallbackQuery, data: str):
 
     # ---- cancel an input prompt ----
     if head == "cx":
-        p = PENDING.pop(uid, None)
+        p = PENDING.pop(pkey(uid, msg.chat.id), None)
         await login_cancel(uid)
         await ans(cb, "Cancelled")
         return await route(client, cb, (p or {}).get("back", "home"))
+
+    # ---- group shortcut: this group as source / target for ALL accounts ----
+    if head == "cg":
+        what = parts[1] if len(parts) > 1 else "t"
+        cid = msg.chat.id
+        accs = visible_accounts(uid)
+        if not accs:
+            return await ans(cb, "No accounts yet", True)
+        await ans(cb, "⏳ Applying…")
+        await show((f"⏳ Applying this group to {len(accs)} account(s)…", K()))
+        results = []
+        for a in accs:
+            try:
+                if what == "t":
+                    ok, err = await a.add_target(cid)
+                    results.append((a, True, None if ok else f"saved, not joined yet: {str(err)[:50]}"))
+                else:
+                    was_live = a.live
+                    if was_live:
+                        await a.stop_stream()
+                    a.source = cid
+                    if was_live:
+                        ok, err, _ = await a.go_live()
+                        results.append((a, ok, None if ok else str(err)))
+                    else:
+                        results.append((a, True, None))
+            except Exception as e:
+                results.append((a, False, str(e)))
+        if what == "s":
+            default_source = cid
+        save_accounts()
+        save_state()
+        verb = "🎯 Target added" if what == "t" else "📡 Source set"
+        return await show(screen_home(uid, await summarize(results, verb), chat=msg.chat))
 
     # ---- accounts ----
     if head == "ac":
@@ -1441,6 +1505,16 @@ async def route(client, cb: CallbackQuery, data: str):
         if sub == "add":
             if not API_ID or not API_HASH:
                 return await ans(cb, "API_ID / API_HASH file ke upar likhe nahi hain", True)
+            if in_group:
+                # login codes / passwords must never land in a group chat
+                await ans(cb, "🔐 Login is done in the private chat", True)
+                link = f"https://t.me/{BOT_USERNAME}?start=menu" if BOT_USERNAME else None
+                rows = ([[B("🔐 Open private chat", url=link, color="g")]] if link else [])
+                rows.append([B("⬅️ Back", "ac:list", "b")])
+                return await show((
+                    "🔐 <b>ADD ACCOUNT</b>\n" + LINE +
+                    "\nFor security the phone login is only done in the bot's <b>private chat</b>.\n"
+                    "Open the private chat → <b>👥 Accounts → ➕ Add Account</b>.", K(*rows)))
             return await ask(client, cb, "login_phone",
                              "📱 <b>ADD ACCOUNT</b>\n" + LINE + "\nSend the phone number with country code.\n"
                              "Example: <code>+919876543210</code>", "ac:list")
@@ -1503,10 +1577,10 @@ async def route(client, cb: CallbackQuery, data: str):
             await show((f"⏳ Starting {len(accs)} account(s)…", K()))
             res = await asyncio.gather(*(a.go_live() for a in accs))
             results = [(a, r[0], r[1] or (f"{len(r[2])} target(s) failed to join" if r[2] else None)) for a, r in zip(accs, res)]
-            return await show(screen_home(uid, await summarize(results, "▶️ Live")))
+            return await show(screen_home(uid, await summarize(results, "▶️ Live"), chat=msg.chat))
         await ans(cb, "⏹ Stopping all…")
         await asyncio.gather(*(a.stop_stream() for a in accs))
-        return await show(screen_home(uid, "⏹ All accounts stopped."))
+        return await show(screen_home(uid, "⏹ All accounts stopped.", chat=msg.chat))
 
     # ---- targets / source for ALL ----
     if head == "tg" and parts[1] == "all":
@@ -1606,17 +1680,30 @@ async def ensure_online(a: Account):
     return ok, err
 
 
-@bot_app.on_message(filters.private & filters.text & has_pending & auth)
+@bot_app.on_message(filters.text & has_pending & auth)
 async def on_text(client, m: Message):
     global default_source
     uid = m.from_user.id
-    p = PENDING.get(uid)
+    key = pkey(uid, m.chat.id)
+    p = PENDING.get(key)
     if not p:
         return
     kind, chat, mid = p["kind"], p["chat"], p["mid"]
     txt = m.text.strip()
+    in_group = m.chat.type != ChatType.PRIVATE
+
+    if in_group:
+        try:
+            await m.delete()            # keep the group clean - the answer only lives inside the panel
+        except Exception:
+            pass
 
     if kind in ("login_phone", "login_code", "login_pass"):
+        if in_group:                    # never accept phone logins inside a group
+            PENDING.pop(key, None)
+            return await edit_ui(client, chat, mid, (
+                "🔐 Login is only done in the bot's <b>private chat</b>.\nOpen the private chat → Accounts → Add Account.",
+                K([B("🏠 Home", "home", "b")])))
         try:
             await m.delete()            # never leave codes / passwords in the chat
         except Exception:
@@ -1648,9 +1735,9 @@ async def on_text(client, m: Message):
             return await ui(("🔒 <b>2-STEP PASSWORD</b>\n" + LINE +
                              "\nThis account has two-step verification. Send the password.", cancel_kb))
         if status == "error":
-            PENDING.pop(uid, None)
+            PENDING.pop(key, None)
             return await ui(screen_accounts(uid, f"❌ {esc(res)}"))
-        PENDING.pop(uid, None)
+        PENDING.pop(key, None)
         return await finish_login(ui, uid, res)
 
     if kind == "login_pass":
@@ -1658,27 +1745,27 @@ async def on_text(client, m: Message):
         if status == "retry":
             return await ui((f"❌ {esc(res)}", cancel_kb))
         if status == "error":
-            PENDING.pop(uid, None)
+            PENDING.pop(key, None)
             return await ui(screen_accounts(uid, f"❌ {esc(res)}"))
-        PENDING.pop(uid, None)
+        PENDING.pop(key, None)
         return await finish_login(ui, uid, res)
 
     # ---------- targets / source ----------
     if kind in ("add_target", "set_source"):
         a = get_account(uid, p["acc"])
         if a is None:
-            PENDING.pop(uid, None)
+            PENDING.pop(key, None)
             return await ui(screen_accounts(uid, "Account not found"))
         await ui(("⏳ Working…", K()))
         ok, err = await ensure_online(a)
         if not ok:
-            PENDING.pop(uid, None)
+            PENDING.pop(key, None)
             return await ui(screen_account(a, f"❌ Could not connect: {esc(str(err)[:150])}"))
         try:
             cid, title = await a.resolve_chat(txt)
         except ValueError as e:
             return await ui((f"❌ {esc(str(e))}\n\nTry again or cancel.", cancel_kb))
-        PENDING.pop(uid, None)
+        PENDING.pop(key, None)
         if kind == "add_target":
             ok, err = await a.add_target(cid)
             note = (f"✅ Target added: <b>{esc(title)}</b> <code>{cid}</code>" if ok
@@ -1696,7 +1783,7 @@ async def on_text(client, m: Message):
         return await ui(screen_account(a, note))
 
     if kind in ("target_all", "source_all"):
-        PENDING.pop(uid, None)
+        PENDING.pop(key, None)
         accs = visible_accounts(uid)
         await ui((f"⏳ Applying to {len(accs)} account(s)…", K()))
         results = []
@@ -1727,14 +1814,14 @@ async def on_text(client, m: Message):
         save_accounts()
         save_state()
         verb = "🎯 Target added" if kind == "target_all" else "📡 Source set"
-        return await ui(screen_home(uid, await summarize(results, verb)))
+        return await ui(screen_home(uid, await summarize(results, verb), chat=m.chat))
 
     if kind == "set_video":
         return await ui(("❌ Please send a <b>video</b> or <b>GIF</b> file, not text.", cancel_kb))
 
     # ---------- users / audio ----------
     if kind == "approve_user":
-        PENDING.pop(uid, None)
+        PENDING.pop(key, None)
         if not txt.lstrip("-").isdigit():
             return await ui(await screen_users(client))
         approved_users.add(int(txt))
@@ -1750,23 +1837,26 @@ async def on_text(client, m: Message):
         v = int(round(v))
         audio_config[param] = clamp_setting(param, v)
         save_state()
-        PENDING.pop(uid, None)
+        PENDING.pop(key, None)
         page = next((k for k, (_, ps) in AUDIO_PAGES.items() if param in ps), "voice")
         return await ui(screen_audio(page, f"✅ {AUDIO_LIMITS[param][4]} set to <b>{audio_config[param]}</b>"))
 
 
-@bot_app.on_message(filters.private & (filters.video | filters.animation) & auth)
+@bot_app.on_message((filters.video | filters.animation) & auth)
 async def on_media(client, m: Message):
     uid = m.from_user.id
-    p = PENDING.get(uid)
+    key = pkey(uid, m.chat.id)
+    p = PENDING.get(key)
     if not p or p.get("kind") != "set_video" or uid != OWNER_ID:
+        return
+    if m.chat.type != ChatType.PRIVATE and not (m.reply_to_message and m.reply_to_message.id == p.get("mid")):
         return
     media = m.video or m.animation
     if media is None:
         return
     panel_video.update(file_id=media.file_id, kind="video" if m.video else "animation")
     save_state()
-    PENDING.pop(uid, None)
+    PENDING.pop(key, None)
     await send_panel(client, m.chat.id, screen_video("✅ Video saved - it now shows on every panel."))
     try:
         await client.delete_messages(p["chat"], p["mid"])        # remove the old prompt
@@ -1789,9 +1879,9 @@ async def cleanup_loop():
     while True:
         await asyncio.sleep(120)
         now = time.time()
-        for uid, p in list(PENDING.items()):
+        for k, p in list(PENDING.items()):
             if now - p.get("ts", now) > 600:
-                PENDING.pop(uid, None)
+                PENDING.pop(k, None)
         for uid, f in list(LOGIN.items()):
             if now - f.get("ts", now) > 600:
                 await login_cancel(uid)
@@ -1835,6 +1925,8 @@ async def main():
         return
     await bot_app.start()
     me = await bot_app.get_me()
+    global BOT_USERNAME
+    BOT_USERNAME = me.username or ""
     print(f"🎧 Audio Forwarder v8 PRO online as @{me.username}")
     print(f"💾 Storage: {'MongoDB' if MONGO_URI else 'local files'}")
     print(f"✅ {len(ACCOUNTS)} account(s) loaded · DSP {'full' if SCIPY_OK else 'basic (install scipy)'}")
