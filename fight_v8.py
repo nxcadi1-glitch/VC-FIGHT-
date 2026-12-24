@@ -10,6 +10,8 @@ Multi-account • Button UI • Clear & Loud voice engine • 🛡 Mute Bypass (
                        mute ho ne par khud ko wapas unmute kar leta hai.
     🔁 Relay via    - audio kisi doosre account se nikalti hai (helper), jab
                        khud ka account mute ho jaye tab bhi awaaz chalti rehti hai.
+    🕵️ Account hide - target group me account anonymous admin ban jata hai, VC aur
+                       messages me account ka naam/id ki jagah GROUP dikhta hai.
 
 Setup:
     pip install -U kurigram py-tgcalls numpy scipy tgcrypto
@@ -652,6 +654,11 @@ class Account:
         self.bypass = bool(d.get("bypass", False))  # send on SPEAKER track: group mic-mute does not apply
         self.guard = bool(d.get("guard", False))    # auto-unmute itself where it has admin rights
         self.helper = str(d.get("helper") or "")    # relay our audio through this account id
+        # ---- 🕵️ Account Hide (anonymous admin in the TARGET groups) ----
+        self.hide = bool(d.get("hide", False))      # show as the GROUP in target chats (name hidden)
+        self.anon_state: Dict[int, str] = {}        # chat_id -> ok / creator / not-admin / off / err
+        self.anon_active: set = set()               # target chats where anonymous is confirmed ON
+        self._me_id: int = 0
         self.server_muted = False                   # muted by the group (not by the 🔇 button)
         self.guard_hits = 0
         self.bypass_frames = 0
@@ -678,6 +685,7 @@ class Account:
             "session": enc_session(self.session), "source": self.source, "targets": self.targets,
             "muted": self.muted, "auto": self.auto,
             "bypass": self.bypass, "guard": self.guard, "helper": self.helper,
+            "hide": self.hide,
         }
 
     @property
@@ -703,6 +711,7 @@ class Account:
             self._register()
             await self.calls.start()
             me = await self.app.get_me()
+            self._me_id = int(me.id)
             self.name = " ".join(x for x in (me.first_name, me.last_name) if x) or self.name
             self.online = True
             self.error = None
@@ -729,6 +738,8 @@ class Account:
         self.joined.clear()
         self.relay_joined.clear()
         self.relay_users.clear()
+        self.anon_state.clear()
+        self.anon_active.clear()
 
     async def disconnect(self):
         await self.stop_stream()
@@ -749,6 +760,15 @@ class Account:
                 await acc._on_call_update(update)
         except Exception as e:
             logger.debug(f"[{self.id}] mute watcher not available: {e}")
+
+        # 🛡 raw update watcher (same trick as invisible.py): the group call participant
+        #    list tells us the exact second the group mutes this account.
+        try:
+            @self.app.on_raw_update()
+            async def _raw_watch(_, update, users, chats):
+                await acc._on_raw_update(update)
+        except Exception as e:
+            logger.debug(f"[{self.id}] raw mute watcher not available: {e}")
 
     async def _on_frames(self, update):
         if self.muted or not self.live or update.chat_id != self.source:
@@ -789,14 +809,15 @@ class Account:
         if chats is None:
             chats = list(self.joined) if mine else [
                 c for c, users in acc.relay_users.items() if self.id in users]
-        device = Device.SPEAKER if (mine and self.bypass) else Device.MICROPHONE
+        speaker_dev = getattr(Device, "SPEAKER", None)
+        device = speaker_dev if (mine and self.bypass and speaker_dev is not None) else Device.MICROPHONE
         sent = 0
         for chat_id in list(chats):
             try:
                 await calls.send_frame(chat_id, device, data)
                 sent += 1
             except Exception as e:
-                if device == Device.SPEAKER:
+                if speaker_dev is not None and device == speaker_dev:
                     try:                       # older library: speaker track not supported
                         await calls.send_frame(chat_id, Device.MICROPHONE, data)
                         sent += 1
@@ -826,6 +847,32 @@ class Account:
             h = self.helper_acc()
             return f"🔁 {h.label if h else 'account missing'}"
         return "🔀 speaker track" if self.bypass else "off"
+
+    async def _on_raw_update(self, update):
+        """Raw UpdateGroupCallParticipants: the exact second the group mutes us.
+        (same signal invisible.py's watcher_a uses)"""
+        if type(update).__name__ != "UpdateGroupCallParticipants":
+            return
+        me_id = self._me_id
+        if not me_id:
+            return
+        try:
+            from pyrogram.raw.types import PeerUser
+            for p in (getattr(update, "participants", None) or []):
+                peer = getattr(p, "peer", None)
+                if isinstance(peer, PeerUser) and int(peer.user_id) == me_id:
+                    muted = bool(getattr(p, "muted", False))
+                    was = self.server_muted
+                    self.server_muted = muted
+                    if muted and not was:
+                        logger.info(f"[{self.id}] group-muted (raw update) - bypass={self.bypass_label}")
+                        if self.guard:
+                            await self.unmute_self()
+                        if self.helper:
+                            await self._sync_helper()
+                    return
+        except Exception as e:
+            logger.debug(f"[{self.id}] raw update: {e}")
 
     async def _on_call_update(self, update):
         """Fire on every group-call change; only the mute flag of our own chats matters."""
@@ -866,6 +913,112 @@ class Account:
             logger.info(f"[{self.id}] auto-unmute ok (#{self.guard_hits})")
         return ok
 
+    # ==================== 🕵️ ACCOUNT HIDE (anonymous admin in targets) ====================
+    def hide_label(self) -> str:
+        if not self.hide:
+            return "off"
+        if not self.targets:
+            return "on · no target"
+        return f"on · {len(self.anon_active)}/{len([t for t in self.targets if t != self.source])} hidden"
+
+    @staticmethod
+    def _input_channel(peer):
+        from pyrogram.raw.types import InputChannel
+        cid = getattr(peer, "channel_id", None)
+        if cid is None:
+            return None
+        return InputChannel(channel_id=int(cid), access_hash=getattr(peer, "access_hash", 0))
+
+    @staticmethod
+    def _anon_rights(rights):
+        """Copy the admin rights this account already has and switch anonymous ON."""
+        from pyrogram.raw.types import ChatAdminRights
+        try:
+            import inspect
+            allowed = set(inspect.signature(ChatAdminRights.__init__).parameters.keys())
+        except Exception:
+            allowed = set()
+        kw = {}
+        for name in ("change_info", "post_messages", "edit_messages", "delete_messages",
+                     "ban_users", "invite_users", "pin_messages", "add_admins", "anonymous",
+                     "manage_call", "other", "manage_topics", "post_stories", "edit_stories",
+                     "delete_stories", "manage_video_chats", "manage_linked_chats",
+                     "manage_ranks"):
+            if name in allowed and rights is not None and getattr(rights, name, False):
+                kw[name] = True
+        if "anonymous" in allowed:
+            kw["anonymous"] = True
+        elif not kw:
+            kw = {"manage_call": True}
+        return ChatAdminRights(**kw)
+
+    async def apply_hide(self, chat_id: int) -> tuple[bool, str]:
+        """Make this account an ANONYMOUS admin in a target group, so the voice chat
+        and messages show the GROUP instead of the account's name/id."""
+        if self.app is None:
+            return False, "not connected"
+        try:
+            from pyrogram.raw.functions.channels import GetParticipant, EditAdmin
+            from pyrogram.raw.types import (ChannelParticipantAdmin, ChannelParticipantCreator,
+                                            InputPeerSelf, InputUserSelf)
+        except Exception:
+            self.anon_state[chat_id] = "err"
+            return False, "library too old"
+        try:
+            peer = await self.app.resolve_peer(chat_id)
+            chan = self._input_channel(peer)
+            if chan is None:
+                self.anon_state[chat_id] = "not-group"
+                return False, "not a supergroup"
+        except Exception as e:
+            self.anon_state[chat_id] = "err"
+            logger.debug(f"[{self.id}] hide resolve_peer {chat_id}: {e}")
+            return False, "chat not found"
+        try:
+            res = await self.app.invoke(GetParticipant(channel=chan, participant=InputPeerSelf()))
+            p = res.participant
+        except Exception as e:
+            self.anon_state[chat_id] = "not-admin"
+            self.anon_active.discard(chat_id)
+            logger.debug(f"[{self.id}] hide: not admin in {chat_id}: {e}")
+            return False, "not admin"
+        try:
+            rights = getattr(p, "admin_rights", None)
+            is_anon = bool(getattr(p, "anonymous", False) or getattr(rights, "anonymous", False))
+            if is_anon:
+                self.anon_active.add(chat_id)
+                self.anon_state[chat_id] = "ok"
+                return True, "already anonymous"
+            new_rights = self._anon_rights(rights)
+            rank = getattr(p, "rank", None) or None
+            await self.app.invoke(EditAdmin(
+                channel=chan,
+                user_id=InputUserSelf(),
+                admin_rights=new_rights,
+                rank=rank,
+            ))
+            self.anon_active.add(chat_id)
+            self.anon_state[chat_id] = "ok"
+            logger.info(f"[{self.id}] 🕵️ hide ON in {chat_id} (anonymous admin)")
+            return True, "anonymous on"
+        except Exception as e:
+            self.anon_state[chat_id] = "err"
+            self.anon_active.discard(chat_id)
+            logger.warning(f"[{self.id}] hide failed in {chat_id}: {e}")
+            return False, str(e)[:80]
+
+    async def sync_hide(self) -> tuple[int, int]:
+        """Apply hide to every target group. Returns (ok, total)."""
+        ok = total = 0
+        for t in list(self.targets):
+            if t == self.source:
+                continue
+            total += 1
+            good, _ = await self.apply_hide(t)
+            if good:
+                ok += 1
+        return ok, total
+
     async def _sync_helper(self) -> int:
         """Make sure the helper is playing in every chat where our audio has to go."""
         h = self.helper_acc()
@@ -899,6 +1052,9 @@ class Account:
             if not ok:
                 return False
         if chat_id not in self.joined and chat_id not in self.relay_joined:
+            await self.cache_chat(chat_id)
+            if self.hide:                              # 🕵️ helper bhi anonymous admin ban jaye
+                await self.apply_hide(chat_id)
             ok, err = await self._play(chat_id)
             if not ok:
                 logger.warning(f"[{self.id}] relay join {chat_id} failed: {err}")
@@ -1053,6 +1209,9 @@ class Account:
     async def _join_target(self, chat_id: int):
         if chat_id == self.source:
             return False, "Target cannot be the source chat"
+        await self.cache_chat(chat_id)
+        if self.hide:                                  # 🕵️ anonymous admin BEFORE joining the VC
+            await self.apply_hide(chat_id)
         ok, err = await self._play(chat_id)
         if ok:
             self.joined.add(chat_id)
@@ -1075,6 +1234,8 @@ class Account:
             self.joined.discard(chat_id)
             if self.calls:
                 await self._leave(chat_id)
+        self.anon_state.pop(chat_id, None)
+        self.anon_active.discard(chat_id)
         h = self.helper_acc()
         if h is not None and chat_id in self.relay_out:
             await h.relay_drop(chat_id, self.id)
@@ -1186,8 +1347,12 @@ async def _login_finish(uid: int, user) -> "Account":
     if old:
         await old.disconnect()
     acc = Account({"id": acc_id, "owner_id": uid, "name": name, "phone": flow["phone"],
-                   "session": session, "source": default_source,
-                   "targets": old.targets if old else []})
+                   "session": session, "source": old.source if old else default_source,
+                   "targets": old.targets if old else [],
+                   "bypass": old.bypass if old else False,
+                   "guard": old.guard if old else False,
+                   "helper": old.helper if old else "",
+                   "hide": old.hide if old else False})
     ACCOUNTS[acc_id] = acc
     save_accounts()
     return acc
@@ -1376,7 +1541,8 @@ def screen_account(a: Account, note: Optional[str] = None):
         f"📡 <b>Source</b>   <code>{a.source or 'not set'}</code>\n"
         f"🎯 <b>Targets</b>   {len(a.joined)}/{len(a.targets)} connected\n"
         f"🛡 <b>Mute Bypass</b>   {a.bypass_label}"
-        + ("   🚫 group-muted" if a.server_muted else "") + "\n" + tl + err
+        + ("   🚫 group-muted" if a.server_muted else "")
+        + (f"\n🕵️ <b>Account hide</b>   {esc(a.hide_label())}" if a.hide else "") + "\n" + tl + err
     )
     rows = []
     if a.live:
@@ -1404,10 +1570,14 @@ def screen_bypass(a: Account, note: Optional[str] = None):
     text = (
         f"🛡 <b>MUTE BYPASS</b> · {esc(a.label)}\n" + LINE + "\n" + note_html(note) +
         f"📶 Group mute   {muted_txt}\n"
+        f"🕵️ Account hide   <b>{esc(a.hide_label())}</b>\n"
         f"🔀 Speaker track   <b>{'ON' if a.bypass else 'OFF'}</b>\n"
         f"🛡 Auto-Unmute   <b>{'ON' if a.guard else 'OFF'}</b>   (unmute attempts: {a.guard_hits})\n"
         f"🔁 Relay via   {relay_txt}\n"
         f"📤 Frames sent through bypass   <b>{a.bypass_frames}</b>\n" + LINE + "\n"
+        "🕵️ <b>Account hide</b> - target group me account ko <b>anonymous admin</b> bana deta hai, "
+        "to VC aur messages me naam ki jagah <b>group</b> dikhta hai. Account ko us group me "
+        "<i>admin</i> hona chahiye.\n"
         "🔀 <b>Speaker track</b> - audio SPEAKER (screen-share) track se jata hai, "
         "group ka mic-mute is par lagta hi nahi.\n"
         "🛡 <b>Auto-Unmute</b> - jis group me account ko <i>Manage Video Chats</i> right hai, "
@@ -1417,10 +1587,13 @@ def screen_bypass(a: Account, note: Optional[str] = None):
         "<i>Har account ka setup alag save hota hai.</i>"
     )
     rows = [
+        [B(f"🕵️ Account hide: {'ON' if a.hide else 'OFF'}", f"bp:i:{a.id}", "g" if a.hide else "b")],
         [B(f"🔀 Speaker track: {'ON' if a.bypass else 'OFF'}", f"bp:d:{a.id}", "g" if a.bypass else "b")],
         [B(f"🛡 Auto-Unmute: {'ON' if a.guard else 'OFF'}", f"bp:g:{a.id}", "g" if a.guard else "b")],
         [B(f"🔁 Relay via: {esc(h.label) if h else 'off'}", f"bp:h:{a.id}", "g" if a.helper else "b")],
     ]
+    if a.hide:
+        rows.append([B("🕵️ Apply hide now", f"bp:a:{a.id}", "b")])
     if a.helper:
         rows.append([B("🔁 Sync relay now", f"bp:y:{a.id}", "b")])
     rows.append([B("⬅️ Back", f"ac:v:{a.id}", "b")])
@@ -1857,6 +2030,25 @@ async def route(client, cb: CallbackQuery, data: str):
         sub = parts[1]
         if sub == "v":
             return await show(screen_bypass(a))
+        if sub == "i":
+            a.hide = not a.hide
+            save_accounts()
+            await ans(cb, f"🕵️ Account hide {'ON' if a.hide else 'OFF'}")
+            if a.hide and a.online:
+                ok, total = await a.sync_hide()
+                return await show(screen_bypass(
+                    a, f"🕵️ Hide applied: <b>{ok}/{total}</b> target group(s)."))
+            if not a.hide:
+                a.anon_state.clear()
+                a.anon_active.clear()
+            return await show(screen_bypass(a))
+        if sub == "a":
+            if not a.online:
+                return await ans(cb, "Account offline - Go Live first", True)
+            await ans(cb, "🕵️ Applying hide…")
+            ok, total = await a.sync_hide()
+            return await show(screen_bypass(
+                a, f"🕵️ Hide result: <b>{ok}/{total}</b> target group(s) anonymous."))
         if sub == "d":
             a.bypass = not a.bypass
             save_accounts()
