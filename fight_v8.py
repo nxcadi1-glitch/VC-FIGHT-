@@ -107,16 +107,18 @@ logging.getLogger("pytgcalls").setLevel(logging.WARNING)
 logging.getLogger("ntgcalls").setLevel(logging.WARNING)
 
 # ==================== AUDIO SETTINGS ====================
-AUDIO_VER = 4           # bump when defaults change so old saved settings don't override them
+AUDIO_VER = 5           # bump when defaults change so old saved settings don't override them
 
+# LOUD DEFAULTS: volume is at the maximum (1000 = 10x), Auto-Loud and Compressor at 5
+# so even a very quiet voice reaches full scale.
 DEFAULT_AUDIO = {
-    "volume": 220,      # % loudness on top of Auto Loudness (100 = unchanged)
-    "agc": 4,           # Auto Loudness 0 off .. 5 loudest: lifts quiet voices to one strong level
-    "clarity": 5,       # dB presence boost + mud cut + rumble filter (0 = off)
+    "volume": 1000,     # % loudness on top of Auto Loudness (100 = unchanged, 1000 = maximum)
+    "agc": 5,           # Auto Loudness 0 off .. 5 loudest: lifts quiet voices to one strong level
+    "clarity": 6,       # dB presence boost + mud cut + rumble filter (0 = off)
     "denoise": 1,       # 0 off, 1 light, 2 medium, 3 strong noise gate
-    "compress": 3,      # 0 off .. 5 strongest (evens out loudness)
-    "bass": 0,          # dB
-    "treble": 2,        # dB
+    "compress": 5,      # 0 off .. 5 strongest (evens out loudness)
+    "bass": 2,          # dB
+    "treble": 4,        # dB
     "limiter": True,    # clean peak limiter (no crackle at high volume)
     "echo": 0,          # 0-100 (0 = off)
     "echo_delay": 120,  # ms
@@ -142,15 +144,17 @@ AUDIO_LIMITS = {
 }
 
 PRESETS = {
-    "clear": ("🎙 Clear Voice", {"volume": 170, "agc": 4, "clarity": 5, "denoise": 2, "compress": 3,
-                                  "bass": 0, "treble": 2, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
-    "loud": ("🔊 Loud", {"volume": 420, "agc": 5, "clarity": 6, "denoise": 1, "compress": 5,
+    "clear": ("🎙 Clear Voice", {"volume": 700, "agc": 5, "clarity": 6, "denoise": 2, "compress": 4,
+                                  "bass": 0, "treble": 3, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
+    "loud": ("🔊 Loud", {"volume": 1000, "agc": 5, "clarity": 6, "denoise": 1, "compress": 5,
                           "bass": 3, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 20, "width": 0}),
-    "extreme": ("🔥 Extreme", {"volume": 800, "agc": 5, "clarity": 7, "denoise": 1, "compress": 5,
+    "extreme": ("🔥 Extreme", {"volume": 1000, "agc": 5, "clarity": 7, "denoise": 1, "compress": 5,
                                 "bass": 3, "treble": 5, "echo": 0, "reverb": 0, "overdrive": 60, "width": 0}),
-    "bass": ("🎸 Bass Boost", {"volume": 190, "agc": 4, "clarity": 3, "denoise": 1, "compress": 3,
+    "max": ("🚀 MAX VOICE", {"volume": 1000, "agc": 5, "clarity": 6, "denoise": 1, "compress": 5,
+                             "bass": 2, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
+    "bass": ("🎸 Bass Boost", {"volume": 850, "agc": 5, "clarity": 4, "denoise": 1, "compress": 4,
                                 "bass": 10, "treble": 1, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
-    "hall": ("🏛 Echo Hall", {"volume": 175, "agc": 4, "clarity": 4, "denoise": 1, "compress": 3,
+    "hall": ("🏛 Echo Hall", {"volume": 800, "agc": 5, "clarity": 4, "denoise": 1, "compress": 4,
                                "bass": 1, "treble": 1, "echo": 25, "echo_delay": 180, "reverb": 35,
                                "overdrive": 0, "width": 40}),
     "flat": ("♻️ Flat / Reset", dict(DEFAULT_AUDIO, volume=100, agc=0, clarity=0, denoise=0, compress=0,
@@ -309,14 +313,14 @@ class AudioProcessor:
             self.agc_db = 0.0
             self.agc_p = None
             return x
-        target = (None, -22.0, -20.0, -18.0, -16.0, -10.0)[level]
+        target = (None, -22.0, -19.0, -16.0, -12.0, -8.0)[level]
         p = float(np.mean(np.square(x)))
         self.agc_p = p if self.agc_p is None else 0.6 * self.agc_p + 0.4 * p
         rms_db = 10.0 * math.log10(max(self.agc_p, 1e-9)) - 90.31      # dBFS (20*log10(32768))
         prev_db = self.agc_db
         if rms_db > -52.0:                                              # speech present
-            desired = max(-9.0, min(36.0, target - rms_db))
-            self.agc_db += (desired - prev_db) * (0.5 if desired < prev_db else 0.07)   # fast down, slow up
+            desired = max(-6.0, min(42.0, target - rms_db))
+            self.agc_db += (desired - prev_db) * (0.5 if desired < prev_db else 0.14)   # fast down, slow up
         return x * ramp(10 ** (prev_db / 20.0), 10 ** (self.agc_db / 20.0), len(x))
 
     def _compress(self, x: np.ndarray, strength: int) -> np.ndarray:
@@ -325,7 +329,7 @@ class AudioProcessor:
             return x
         ratio = (1, 2.0, 3.0, 4.0, 6.0, 10.0)[strength]
         thr_db = -30.0 + strength * 1.5
-        makeup_db = 2.5 * strength
+        makeup_db = 3.4 * strength
         rms = float(np.sqrt(np.mean(np.square(x)))) / 32768.0
         lvl = _db(rms)
         red = (thr_db - lvl) * (1 - 1 / ratio) if lvl > thr_db else 0.0
@@ -379,7 +383,7 @@ class AudioProcessor:
         return np.stack([mid + side, mid - side], axis=1)
 
     def _limit(self, x: np.ndarray, enabled: bool) -> np.ndarray:
-        ceiling = 32400.0
+        ceiling = 32700.0
         if enabled:
             peak = float(np.max(np.abs(x))) if len(x) else 0.0
             target = min(1.0, ceiling / peak) if peak > 0 else 1.0
@@ -388,7 +392,7 @@ class AudioProcessor:
             self.lim_gain = new
             x = x * ramp(prev, new, len(x))
         # soft knee catches any left-over overshoot - rounded, never harsh crackle
-        knee = 26000.0
+        knee = 30000.0
         a = np.abs(x)
         over = a > knee
         if np.any(over):
@@ -1064,7 +1068,7 @@ def screen_home(uid: int, note: Optional[str] = None, chat=None):
         f"🎙 Clarity {c['clarity']} dB  ·  🧹 Denoise {c['denoise']}  ·  📈 Comp {c['compress']}\n"
         f"⏱ Uptime   {uptime()}\n" + LINE + "\n"
         + (f"💬 <b>This group</b>   <code>{chat.id}</code>\n" if in_group else "")
-        + "<i>Voice is already tuned loud + clear.</i>"
+        + "<i>Voice is at MAX loudness (volume 1000% + Auto-Loud 5).</i>"
     )
     rows = []
     if in_group:
@@ -1184,9 +1188,10 @@ def screen_audio(page: str, note: Optional[str] = None):
 def screen_presets(note: Optional[str] = None):
     text = ("🎯 <b>PRESETS</b>\n" + LINE + "\n" + note_html(note) +
             "🎙 <b>Clear Voice</b> - cleanest speech\n🔊 <b>Loud</b> - strong and clear\n"
-            "🔥 <b>Extreme</b> - maximum loudness, still limited\n🎸 <b>Bass Boost</b> · 🏛 <b>Echo Hall</b>\n"
-            "♻️ <b>Flat</b> - no processing\n" + LINE + "\nThe default is already loud + clear.\nTap one to apply it to all accounts instantly.")
-    cols = {"clear": "g", "loud": "b", "extreme": "r", "bass": "b", "hall": "b", "flat": "r"}
+            "🔥 <b>Extreme</b> - maximum loudness, still limited\n🚀 <b>MAX VOICE</b> - volume 1000% + Auto-Loud 5\n"
+            "🎸 <b>Bass Boost</b> · 🏛 <b>Echo Hall</b>\n"
+            "♻️ <b>Flat</b> - no processing\n" + LINE + "\nDefault is already at maximum loudness.\nTap one to apply it to all accounts instantly.")
+    cols = {"clear": "g", "loud": "b", "extreme": "r", "max": "r", "bass": "b", "hall": "b", "flat": "r"}
     btns = [B(PRESETS[k][0], f"pr:{k}", cols[k]) for k in PRESETS]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([B("🎚 Audio Studio", "au:p:voice", "b"), B("🏠 Home", "home", "b")])
@@ -1216,7 +1221,8 @@ def screen_help():
         "3️⃣ Open an account → <b>➕ Add Target</b> (group id, @username or invite link).\n\n"
         "4️⃣ Tap <b>▶️ Go Live</b>. Each account records the source and forwards the audio to its targets.\n\n"
         "💡 Every account must be a member of its groups and the voice chats must be running.\n"
-        "🎙 Best clarity: <b>Presets → Clear Voice</b>. Maximum volume: <b>Presets → Extreme</b>.\n"
+        "🎙 Best clarity: <b>Presets → Clear Voice</b>. Maximum volume: <b>Presets → 🚀 MAX VOICE</b> "
+        "(volume 1000% + Auto-Loud 5).\n"
         "💬 <b>Works in groups too</b> - add the bot to a group, send <code>/start</code> there and use the same "
         "buttons. When the bot asks for a value in a group, <b>reply to its message</b>. "
         "Phone login stays in the private chat only."
