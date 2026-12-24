@@ -1,6 +1,15 @@
 """
-🎧 Audio Forwarder v8 PRO
-Multi-account • Button UI • Clear & Loud voice engine
+🎧 Audio Forwarder v9 PRO
+Multi-account • Button UI • Clear & Loud voice engine • 🛡 Mute Bypass (per account)
+
+🛡 MUTE BYPASS (Account → 🛡 Mute Bypass)
+    Har account ka apna alag setup hota hai:
+    🔀 Speaker track - audio SPEAKER (screen-share) track se jata hai, group ka
+                       mic-mute lagta hi nahi.
+    🛡 Auto-Unmute  - jis group me account admin hai (Manage Video Chats), wahan
+                       mute ho ne par khud ko wapas unmute kar leta hai.
+    🔁 Relay via    - audio kisi doosre account se nikalti hai (helper), jab
+                       khud ka account mute ho jaye tab bhi awaaz chalti rehti hai.
 
 Setup:
     pip install -U kurigram py-tgcalls numpy scipy tgcrypto
@@ -639,6 +648,19 @@ class Account:
         self.targets: List[int] = [int(x) for x in d.get("targets", [])]
         self.muted = bool(d.get("muted", False))
         self.auto = bool(d.get("auto", False))      # resume live after bot restart
+        # ---- 🛡 Mute Bypass (per account, saved with the account) ----
+        self.bypass = bool(d.get("bypass", False))  # send on SPEAKER track: group mic-mute does not apply
+        self.guard = bool(d.get("guard", False))    # auto-unmute itself where it has admin rights
+        self.helper = str(d.get("helper") or "")    # relay our audio through this account id
+        self.server_muted = False                   # muted by the group (not by the 🔇 button)
+        self.guard_hits = 0
+        self.bypass_frames = 0
+        self.relay_out: set = set()                 # chats we carry through the helper
+        self.relay_joined: set = set()               # chats where WE carry someone else's audio
+        self.relay_users: Dict[int, set] = {}        # chat -> {account ids whose audio we carry}
+        self._bp_task: Optional[asyncio.Task] = None
+        self._helper_try: float = 0.0               # throttle helper reconnect attempts
+        self._guard_try: float = 0.0                # throttle unmute retries
         self.app: Optional[Client] = None
         self.calls: Optional[PyTgCalls] = None
         self.online = False
@@ -655,6 +677,7 @@ class Account:
             "id": self.id, "owner_id": self.owner_id, "name": self.name, "phone": self.phone,
             "session": enc_session(self.session), "source": self.source, "targets": self.targets,
             "muted": self.muted, "auto": self.auto,
+            "bypass": self.bypass, "guard": self.guard, "helper": self.helper,
         }
 
     @property
@@ -691,6 +714,8 @@ class Account:
             return False, str(e)
 
     async def _teardown(self):
+        self._stop_bp_task()
+        await self._release_relays()
         for obj, meth in ((self.calls, "stop"), (self.app, "stop")):
             if obj is not None:
                 try:
@@ -702,6 +727,8 @@ class Account:
         self.online = False
         self.live = False
         self.joined.clear()
+        self.relay_joined.clear()
+        self.relay_users.clear()
 
     async def disconnect(self):
         await self.stop_stream()
@@ -715,10 +742,23 @@ class Account:
         async def _frames(_, update: StreamFrames):
             await acc._on_frames(update)
 
+        # 🛡 listen for "you are muted" so the guard / relay can react at once
+        try:
+            @self.calls.on_update()
+            async def _mute_watch(_, update):
+                await acc._on_call_update(update)
+        except Exception as e:
+            logger.debug(f"[{self.id}] mute watcher not available: {e}")
+
     async def _on_frames(self, update):
-        if self.muted or not self.live or update.chat_id != self.source or not self.joined:
+        if self.muted or not self.live or update.chat_id != self.source:
             return
         if not update.frames:
+            return
+        helper = self.helper_acc()
+        relay_chats = ([c for c, users in helper.relay_users.items() if self.id in users]
+                       if helper is not None and helper.calls is not None else [])
+        if not self.joined and not relay_chats:
             return
         async with self.lock:
             try:
@@ -726,16 +766,194 @@ class Account:
                 if mixed is None:
                     return
                 data = self.proc.process(mixed, CHANNELS).tobytes()
-                for chat_id in list(self.joined):
-                    try:
-                        await self.calls.send_frame(chat_id, Device.MICROPHONE, data)
-                    except Exception as e:
-                        msg = str(e).lower()
-                        if "not found" in msg or "invalid" in msg:
-                            self.joined.discard(chat_id)
-                            logger.warning(f"[{self.id}] dropped {chat_id}: {e}")
+                # 🛡 relay first: if a helper is carrying this account's audio, the group
+                #    never sees our own (possibly muted) microphone.
+                if relay_chats:
+                    sent = await self._push(helper, data, relay_chats)
+                    if sent:
+                        self.bypass_frames += 1
+                        return
+                if self.joined:
+                    await self._push(self, data)
             except Exception as e:
                 logger.error(f"[{self.id}] frame error: {e}")
+
+    async def _push(self, acc: "Account", data: bytes, chats=None) -> int:
+        """Send one processed frame from `acc` (us, or the relay helper).
+        Our own frames go on the SPEAKER track when 🔀 is ON, so a group mic-mute
+        does not drop them. Falls back to MICROPHONE if the track is refused."""
+        calls = acc.calls
+        if calls is None:
+            return 0
+        mine = acc is self
+        if chats is None:
+            chats = list(self.joined) if mine else [
+                c for c, users in acc.relay_users.items() if self.id in users]
+        device = Device.SPEAKER if (mine and self.bypass) else Device.MICROPHONE
+        sent = 0
+        for chat_id in list(chats):
+            try:
+                await calls.send_frame(chat_id, device, data)
+                sent += 1
+            except Exception as e:
+                if device == Device.SPEAKER:
+                    try:                       # older library: speaker track not supported
+                        await calls.send_frame(chat_id, Device.MICROPHONE, data)
+                        sent += 1
+                        continue
+                    except Exception:
+                        pass
+                msg = str(e).lower()
+                if "not found" in msg or "invalid" in msg:
+                    if mine:
+                        self.joined.discard(chat_id)
+                    else:
+                        await acc.relay_drop(chat_id, self.id)
+                    logger.warning(f"[{acc.id}] dropped {chat_id}: {e}")
+        return sent
+
+    # ==================== 🛡 MUTE BYPASS ====================
+    def helper_acc(self) -> Optional["Account"]:
+        """The account that carries our audio (relay), if one is set and it exists."""
+        if not self.helper:
+            return None
+        h = ACCOUNTS.get(self.helper)
+        return h if h is not None and h is not self else None
+
+    @property
+    def bypass_label(self) -> str:
+        if self.helper:
+            h = self.helper_acc()
+            return f"🔁 {h.label if h else 'account missing'}"
+        return "🔀 speaker track" if self.bypass else "off"
+
+    async def _on_call_update(self, update):
+        """Fire on every group-call change; only the mute flag of our own chats matters."""
+        muted = getattr(update, "muted", None)
+        if muted is None:
+            return
+        chat_id = getattr(update, "chat_id", None)
+        if chat_id is None:
+            chat_id = getattr(getattr(update, "chat", None), "id", None)
+        if chat_id is not None and chat_id not in self.joined and chat_id != self.source:
+            return
+        self.server_muted = bool(muted)
+        if not muted:
+            return
+        logger.info(f"[{self.id}] muted by the group ({chat_id}) - bypass={self.bypass_label}")
+        if self.guard:
+            await self.unmute_self()
+        if self.helper:
+            await self._sync_helper()
+
+    async def unmute_self(self) -> bool:
+        """Unmute ourselves where we are allowed to (needs 'Manage Video Chats')."""
+        if self.calls is None:
+            return False
+        fn = getattr(self.calls, "unmute", None)
+        if fn is None:
+            return False
+        ok = False
+        for chat_id in ([self.source] if self.source else []) + list(self.joined):
+            try:
+                await fn(chat_id)
+                ok = True
+            except Exception as e:
+                logger.debug(f"[{self.id}] unmute {chat_id}: {e}")
+        if ok:
+            self.server_muted = False
+            self.guard_hits += 1
+            logger.info(f"[{self.id}] auto-unmute ok (#{self.guard_hits})")
+        return ok
+
+    async def _sync_helper(self) -> int:
+        """Make sure the helper is playing in every chat where our audio has to go."""
+        h = self.helper_acc()
+        if h is None or not self.joined:
+            return 0
+        if h.calls is None:
+            if time.time() - self._helper_try < 15.0:    # do not hammer a dead helper
+                return 0
+            self._helper_try = time.time()
+            ok, _ = await h.connect()
+            if not ok:
+                return 0
+        for chat_id in list(self.relay_out):          # drop chats we no longer forward to
+            if chat_id not in self.joined:
+                await h.relay_drop(chat_id, self.id)
+                self.relay_out.discard(chat_id)
+        done = 0
+        for chat_id in list(self.joined):
+            if chat_id in h.relay_joined:
+                self.relay_out.add(chat_id)
+                continue
+            if await h.relay_add(chat_id, self.id):
+                self.relay_out.add(chat_id)
+                done += 1
+        return done
+
+    async def relay_add(self, chat_id: int, owner: str) -> bool:
+        """Called on the HELPER: start playing in `chat_id` so `owner`'s audio can flow."""
+        if self.calls is None:
+            ok, _ = await self.connect()
+            if not ok:
+                return False
+        if chat_id not in self.joined and chat_id not in self.relay_joined:
+            ok, err = await self._play(chat_id)
+            if not ok:
+                logger.warning(f"[{self.id}] relay join {chat_id} failed: {err}")
+                return False
+            self.relay_joined.add(chat_id)
+            logger.info(f"[{self.id}] relay joined {chat_id} for {owner}")
+        self.relay_users.setdefault(chat_id, set()).add(owner)
+        return True
+
+    async def relay_drop(self, chat_id: int, owner: str) -> None:
+        users = self.relay_users.get(chat_id)
+        if users:
+            users.discard(owner)
+            if users:
+                return
+        self.relay_users.pop(chat_id, None)
+        if chat_id in self.relay_joined:
+            self.relay_joined.discard(chat_id)
+            if chat_id not in self.joined:
+                await self._leave(chat_id)
+
+    async def _release_relays(self) -> None:
+        """Give back every chat we borrowed on the helper."""
+        h = self.helper_acc()
+        if h is not None:
+            for chat_id in list(self.relay_out):
+                await h.relay_drop(chat_id, self.id)
+        self.relay_out.clear()
+
+    def _stop_bp_task(self) -> None:
+        t = self._bp_task
+        if t is not None and not t.done():
+            t.cancel()
+        self._bp_task = None
+
+    def start_bp_task(self) -> None:
+        self._stop_bp_task()
+        self._bp_task = asyncio.create_task(self.bypass_loop())
+
+    async def bypass_loop(self) -> None:
+        """Every few seconds: keep the relay alive, re-join lost chats, retry the unmute."""
+        while self.live:
+            try:
+                await asyncio.sleep(4.0)
+                if not self.live:
+                    return
+                if self.helper:
+                    await self._sync_helper()
+                if self.guard and self.server_muted and time.time() - self._guard_try > 15.0:
+                    self._guard_try = time.time()
+                    await self.unmute_self()
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                logger.debug(f"[{self.id}] bypass loop: {e}")
 
     # ----- chats -----
     async def cache_chat(self, chat_id: int) -> bool:
@@ -824,6 +1042,11 @@ class Account:
                 ok, err = await self._join_target(t)
                 if not ok:
                     failed.append((t, err))
+            self.start_bp_task()                        # 🛡 guard + relay keeper
+            if self.helper:
+                await self._sync_helper()
+            if self.guard:
+                await self.unmute_self()
             save_accounts()
             return True, None, failed
 
@@ -852,11 +1075,17 @@ class Account:
             self.joined.discard(chat_id)
             if self.calls:
                 await self._leave(chat_id)
+        h = self.helper_acc()
+        if h is not None and chat_id in self.relay_out:
+            await h.relay_drop(chat_id, self.id)
+            self.relay_out.discard(chat_id)
         save_accounts()
 
     async def stop_stream(self):
         self.live = False
         self.auto = False
+        self._stop_bp_task()
+        await self._release_relays()                    # 🛡 give the helper's chats back
         if self.calls:
             for chat_id in list(self.joined):
                 await self._leave(chat_id)
@@ -1145,7 +1374,9 @@ def screen_account(a: Account, note: Optional[str] = None):
         f"📱 <b>Phone</b>   {esc(a.phone) or '—'}\n"
         f"📶 <b>Status</b>   {status}   {'🔇 Muted' if a.muted else '🔊 Audio on'}\n"
         f"📡 <b>Source</b>   <code>{a.source or 'not set'}</code>\n"
-        f"🎯 <b>Targets</b>   {len(a.joined)}/{len(a.targets)} connected\n{tl}{err}"
+        f"🎯 <b>Targets</b>   {len(a.joined)}/{len(a.targets)} connected\n"
+        f"🛡 <b>Mute Bypass</b>   {a.bypass_label}"
+        + ("   🚫 group-muted" if a.server_muted else "") + "\n" + tl + err
     )
     rows = []
     if a.live:
@@ -1153,7 +1384,8 @@ def screen_account(a: Account, note: Optional[str] = None):
     else:
         rows.append([B("▶️ Go Live", f"ac:live:{a.id}", "g")])
     rows.append([B("➕ Add Target", f"ac:tg:{a.id}", "g"), B("📡 Set Source", f"ac:src:{a.id}", "b")])
-    rows.append([B("🔊 Unmute" if a.muted else "🔇 Mute", f"ac:mute:{a.id}", "g" if a.muted else "r")])
+    rows.append([B("🔊 Unmute" if a.muted else "🔇 Mute", f"ac:mute:{a.id}", "g" if a.muted else "r"),
+                 B("🛡 Mute Bypass", f"bp:v:{a.id}", "b")])
     trow = [B(f"🗑 {t}", f"ac:rt:{a.id}:{t}", "r") for t in a.targets[:8]]
     for i in range(0, len(trow), 2):
         rows.append(trow[i:i + 2])
@@ -1161,6 +1393,37 @@ def screen_account(a: Account, note: Optional[str] = None):
     if a.id != "main":
         last.insert(0, B("🗑 Remove Account", f"ac:del:{a.id}", "r"))
     rows.append(last)
+    return text, K(*rows)
+
+
+def screen_bypass(a: Account, note: Optional[str] = None):
+    h = a.helper_acc()
+    relay_txt = (f"🔁 <b>{esc(h.label)}</b>  ({'online' if h.online else 'offline'})" if a.helper
+                 else "🚫 off")
+    muted_txt = "🚫 <b>muted by group</b>" if a.server_muted else "✅ not muted"
+    text = (
+        f"🛡 <b>MUTE BYPASS</b> · {esc(a.label)}\n" + LINE + "\n" + note_html(note) +
+        f"📶 Group mute   {muted_txt}\n"
+        f"🔀 Speaker track   <b>{'ON' if a.bypass else 'OFF'}</b>\n"
+        f"🛡 Auto-Unmute   <b>{'ON' if a.guard else 'OFF'}</b>   (unmute attempts: {a.guard_hits})\n"
+        f"🔁 Relay via   {relay_txt}\n"
+        f"📤 Frames sent through bypass   <b>{a.bypass_frames}</b>\n" + LINE + "\n"
+        "🔀 <b>Speaker track</b> - audio SPEAKER (screen-share) track se jata hai, "
+        "group ka mic-mute is par lagta hi nahi.\n"
+        "🛡 <b>Auto-Unmute</b> - jis group me account ko <i>Manage Video Chats</i> right hai, "
+        "wahan mute hone par khud ko wapas unmute kar leta hai.\n"
+        "🔁 <b>Relay via</b> - is account ki audio kisi doosre account (helper) se nikalti hai. "
+        "Helper ko un groups me member hona chahiye.\n"
+        "<i>Har account ka setup alag save hota hai.</i>"
+    )
+    rows = [
+        [B(f"🔀 Speaker track: {'ON' if a.bypass else 'OFF'}", f"bp:d:{a.id}", "g" if a.bypass else "b")],
+        [B(f"🛡 Auto-Unmute: {'ON' if a.guard else 'OFF'}", f"bp:g:{a.id}", "g" if a.guard else "b")],
+        [B(f"🔁 Relay via: {esc(h.label) if h else 'off'}", f"bp:h:{a.id}", "g" if a.helper else "b")],
+    ]
+    if a.helper:
+        rows.append([B("🔁 Sync relay now", f"bp:y:{a.id}", "b")])
+    rows.append([B("⬅️ Back", f"ac:v:{a.id}", "b")])
     return text, K(*rows)
 
 
@@ -1210,8 +1473,9 @@ def screen_status(uid: int):
     accs = visible_accounts(uid)
     lines = []
     for a in accs[:10]:
+        bp = " 🛡" if (a.bypass or a.guard or a.helper) else ""
         lines.append(f"{a.state_icon} <b>{esc(a.label)}</b>  src <code>{a.source or '-'}</code>  "
-                     f"→ {len(a.joined)}/{len(a.targets)}{'  🔇' if a.muted else ''}")
+                     f"→ {len(a.joined)}/{len(a.targets)}{'  🔇' if a.muted else ''}{bp}")
     if len(accs) > 10:
         lines.append(f"… +{len(accs) - 10} more")
     text = ("📊 <b>STATUS</b>\n" + LINE + "\n" + ("\n".join(lines) if lines else "No accounts.") + "\n" + LINE + "\n"
@@ -1228,6 +1492,10 @@ def screen_help():
         "2️⃣ <b>Set the 📡 Source</b> - the group whose voice chat you capture.\n\n"
         "3️⃣ Open an account → <b>➕ Add Target</b> (group id, @username or invite link).\n\n"
         "4️⃣ Tap <b>▶️ Go Live</b>. Each account records the source and forwards the audio to its targets.\n\n"
+        "🛡 <b>Mute Bypass</b> (account ke andar) - har account ka apna alag setup:\n"
+        "   • <b>🔀 Speaker track</b> - audio speaker/screen-share track se jata hai, group mute ka asar nahi.\n"
+        "   • <b>🛡 Auto-Unmute</b> - admin right (<i>Manage Video Chats</i>) wale group me khud unmute ho jata hai.\n"
+        "   • <b>🔁 Relay via</b> - audio doosre account (helper) se nikalti hai; helper ko target groups me hona chahiye.\n\n"
         "💡 Every account must be a member of its groups and the voice chats must be running.\n"
         "🎙 Best clarity: <b>Presets → Clear Voice</b>. Maximum volume: <b>Presets → 🚀 MAX VOICE</b> "
         "(volume 1000% + Auto-Loud 5).\n"
@@ -1580,6 +1848,68 @@ async def route(client, cb: CallbackQuery, data: str):
             save_accounts()
             await ans(cb, "Account removed")
             return await show(screen_accounts(uid, "🗑 Account removed."))
+
+    # ---- 🛡 mute bypass (per account) ----
+    if head == "bp":
+        a = get_account(uid, parts[2]) if len(parts) > 2 else None
+        if a is None:
+            return await ans(cb, "Account not found", True)
+        sub = parts[1]
+        if sub == "v":
+            return await show(screen_bypass(a))
+        if sub == "d":
+            a.bypass = not a.bypass
+            save_accounts()
+            await ans(cb, f"🔀 Speaker track {'ON' if a.bypass else 'OFF'}")
+            return await show(screen_bypass(a))
+        if sub == "g":
+            a.guard = not a.guard
+            save_accounts()
+            await ans(cb, f"🛡 Auto-Unmute {'ON' if a.guard else 'OFF'}")
+            if a.guard and a.live:
+                await a.unmute_self()
+            return await show(screen_bypass(a))
+        if sub == "h":
+            rows = []
+            for x in visible_accounts(uid):
+                if x.id == a.id:
+                    continue
+                mark = "✅ " if a.helper == x.id else ""
+                rows.append([B(f"{mark}{x.state_icon} {x.label}", f"bp:s:{a.id}:{x.id}",
+                               "g" if a.helper == x.id else "b")])
+            rows.append([B("🚫 No relay", f"bp:s:{a.id}:0", "r")])
+            rows.append([B("⬅️ Back", f"bp:v:{a.id}", "b")])
+            return await show((
+                f"🔁 <b>RELAY VIA</b> · {esc(a.label)}\n" + LINE +
+                "\nChoose the account that will carry this account's audio.\n"
+                "It must be a member of the target groups.", K(*rows)))
+        if sub == "s":
+            new_helper = parts[3] if len(parts) > 3 else "0"
+            old = a.helper_acc()
+            if old is not None:                          # give back the chats of the old helper
+                for cid in list(a.relay_out):
+                    await old.relay_drop(cid, a.id)
+                a.relay_out.clear()
+            if new_helper == "0":
+                a.helper = ""
+                await ans(cb, "🔁 Relay off")
+            elif new_helper == a.id:
+                a.helper = str(old.id) if old else ""
+                await ans(cb, "Same account - choose another", True)
+            else:
+                a.helper = new_helper
+                h = a.helper_acc()
+                await ans(cb, f"🔁 Relay via {h.label if h else new_helper}")
+                if a.live and h is not None:
+                    await a._sync_helper()
+            save_accounts()
+            return await show(screen_bypass(a))
+        if sub == "y":
+            if a.helper:
+                await ans(cb, "⏳ Syncing relay…")
+                await a._sync_helper()
+                return await show(screen_bypass(a, f"🔁 Relay synced - {len(a.relay_out)} chat(s) active."))
+            return await show(screen_bypass(a))
 
     # ---- start / stop all ----
     if head == "go":
