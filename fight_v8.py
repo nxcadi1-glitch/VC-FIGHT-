@@ -107,15 +107,16 @@ logging.getLogger("pytgcalls").setLevel(logging.WARNING)
 logging.getLogger("ntgcalls").setLevel(logging.WARNING)
 
 # ==================== AUDIO SETTINGS ====================
-AUDIO_VER = 5           # bump when defaults change so old saved settings don't override them
+AUDIO_VER = 6           # bump when defaults change so old saved settings don't override them
 
 # LOUD DEFAULTS: volume is at the maximum (1000 = 10x), Auto-Loud and Compressor at 5
-# so even a very quiet voice reaches full scale.
+# so even a very quiet voice reaches full scale.  Denoise stays OFF: the noise gate was
+# the thing that made the voice 'dab' (drop) every time you stopped speaking.
 DEFAULT_AUDIO = {
     "volume": 1000,     # % loudness on top of Auto Loudness (100 = unchanged, 1000 = maximum)
     "agc": 5,           # Auto Loudness 0 off .. 5 loudest: lifts quiet voices to one strong level
     "clarity": 6,       # dB presence boost + mud cut + rumble filter (0 = off)
-    "denoise": 1,       # 0 off, 1 light, 2 medium, 3 strong noise gate
+    "denoise": 0,       # 0 off, 1 light, 2 medium, 3 strong noise gate (0 = voice never drops)
     "compress": 5,      # 0 off .. 5 strongest (evens out loudness)
     "bass": 2,          # dB
     "treble": 4,        # dB
@@ -144,17 +145,17 @@ AUDIO_LIMITS = {
 }
 
 PRESETS = {
-    "clear": ("🎙 Clear Voice", {"volume": 700, "agc": 5, "clarity": 6, "denoise": 2, "compress": 4,
+    "clear": ("🎙 Clear Voice", {"volume": 700, "agc": 5, "clarity": 6, "denoise": 0, "compress": 4,
                                   "bass": 0, "treble": 3, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
-    "loud": ("🔊 Loud", {"volume": 1000, "agc": 5, "clarity": 6, "denoise": 1, "compress": 5,
+    "loud": ("🔊 Loud", {"volume": 1000, "agc": 5, "clarity": 6, "denoise": 0, "compress": 5,
                           "bass": 3, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 20, "width": 0}),
-    "extreme": ("🔥 Extreme", {"volume": 1000, "agc": 5, "clarity": 7, "denoise": 1, "compress": 5,
+    "extreme": ("🔥 Extreme", {"volume": 1000, "agc": 5, "clarity": 7, "denoise": 0, "compress": 5,
                                 "bass": 3, "treble": 5, "echo": 0, "reverb": 0, "overdrive": 60, "width": 0}),
-    "max": ("🚀 MAX VOICE", {"volume": 1000, "agc": 5, "clarity": 6, "denoise": 1, "compress": 5,
+    "max": ("🚀 MAX VOICE", {"volume": 1000, "agc": 5, "clarity": 6, "denoise": 0, "compress": 5,
                              "bass": 2, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
-    "bass": ("🎸 Bass Boost", {"volume": 850, "agc": 5, "clarity": 4, "denoise": 1, "compress": 4,
+    "bass": ("🎸 Bass Boost", {"volume": 850, "agc": 5, "clarity": 4, "denoise": 0, "compress": 4,
                                 "bass": 10, "treble": 1, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
-    "hall": ("🏛 Echo Hall", {"volume": 800, "agc": 5, "clarity": 4, "denoise": 1, "compress": 4,
+    "hall": ("🏛 Echo Hall", {"volume": 800, "agc": 5, "clarity": 4, "denoise": 0, "compress": 4,
                                "bass": 1, "treble": 1, "echo": 25, "echo_delay": 180, "reverb": 35,
                                "overdrive": 0, "width": 40}),
     "flat": ("♻️ Flat / Reset", dict(DEFAULT_AUDIO, volume=100, agc=0, clarity=0, denoise=0, compress=0,
@@ -300,42 +301,48 @@ class AudioProcessor:
             self.gate_gain = 1.0
             return x
         rms = float(np.sqrt(np.mean(np.square(x)))) / 32768.0
-        target = 1.0 if _db(rms) > thr else 0.12
+        # floor 0.85 instead of 0.12: the gate only trims hiss, it never swallows the end of a word
+        target = 1.0 if _db(rms) > thr else 0.85
         prev = self.gate_gain
-        new = prev + (target - prev) * (0.7 if target > prev else 0.12)   # open fast, close slow
+        new = prev + (target - prev) * (0.95 if target > prev else 0.10)   # open instantly, close slow
         self.gate_gain = new
         return x * ramp(prev, new, len(x))
 
     def _agc(self, x: np.ndarray, level: int) -> np.ndarray:
-        """Auto Loudness: lifts quiet voices (and tames loud ones) to one steady strong level.
-        Never boosts silence/noise - the gain is held while nobody is speaking."""
+        """Auto Loudness: lifts quiet voices to one steady strong level.
+        ANTI-DAB: the boost is never cut below the incoming level and it snaps back on the
+        first frame of every new sentence, so a pause can never make the voice go quiet."""
         if level <= 0:
             self.agc_db = 0.0
             self.agc_p = None
             return x
-        target = (None, -22.0, -19.0, -16.0, -12.0, -8.0)[level]
+        target = (None, -20.0, -17.0, -14.0, -10.0, -6.0)[level]
         p = float(np.mean(np.square(x)))
-        self.agc_p = p if self.agc_p is None else 0.6 * self.agc_p + 0.4 * p
+        silent_before = self.agc_p is None or (10.0 * math.log10(max(self.agc_p, 1e-9)) - 90.31) <= -52.0
+        # first frame after a pause: take the real level at once instead of easing up slowly
+        self.agc_p = p if silent_before else 0.35 * self.agc_p + 0.65 * p
         rms_db = 10.0 * math.log10(max(self.agc_p, 1e-9)) - 90.31      # dBFS (20*log10(32768))
         prev_db = self.agc_db
         if rms_db > -52.0:                                              # speech present
-            desired = max(-6.0, min(42.0, target - rms_db))
-            self.agc_db += (desired - prev_db) * (0.5 if desired < prev_db else 0.14)   # fast down, slow up
+            desired = max(0.0, min(36.0, target - rms_db))              # never below 0 dB = never quieter
+            step = 0.45 if desired > prev_db else 0.25                  # fast up, quick down
+            self.agc_db += (desired - prev_db) * step
         return x * ramp(10 ** (prev_db / 20.0), 10 ** (self.agc_db / 20.0), len(x))
 
     def _compress(self, x: np.ndarray, strength: int) -> np.ndarray:
         if strength <= 0:
             self.comp_gain = 1.0
             return x
-        ratio = (1, 2.0, 3.0, 4.0, 6.0, 10.0)[strength]
-        thr_db = -30.0 + strength * 1.5
+        ratio = (1, 1.5, 2.0, 2.5, 3.0, 4.0)[strength]
+        thr_db = -24.0 + strength * 2.0
         makeup_db = 3.4 * strength
         rms = float(np.sqrt(np.mean(np.square(x)))) / 32768.0
         lvl = _db(rms)
         red = (thr_db - lvl) * (1 - 1 / ratio) if lvl > thr_db else 0.0
         target = 10 ** ((red + makeup_db) / 20.0)
         prev = self.comp_gain
-        new = prev + (target - prev) * (0.6 if target < prev else 0.08)   # fast attack, slow release
+        # fast both ways: after a loud word the gain is back immediately (no 'dab' on the next one)
+        new = prev + (target - prev) * 0.45
         self.comp_gain = new
         return x * ramp(prev, new, len(x))
 
@@ -388,7 +395,8 @@ class AudioProcessor:
             peak = float(np.max(np.abs(x))) if len(x) else 0.0
             target = min(1.0, ceiling / peak) if peak > 0 else 1.0
             prev = self.lim_gain
-            new = target if target < prev else prev + (target - prev) * 0.08
+            # clamp down at once, but come straight back up (no quiet tail after a loud word)
+            new = target if target < prev else prev + (target - prev) * 0.45
             self.lim_gain = new
             x = x * ramp(prev, new, len(x))
         # soft knee catches any left-over overshoot - rounded, never harsh crackle
@@ -1068,7 +1076,7 @@ def screen_home(uid: int, note: Optional[str] = None, chat=None):
         f"🎙 Clarity {c['clarity']} dB  ·  🧹 Denoise {c['denoise']}  ·  📈 Comp {c['compress']}\n"
         f"⏱ Uptime   {uptime()}\n" + LINE + "\n"
         + (f"💬 <b>This group</b>   <code>{chat.id}</code>\n" if in_group else "")
-        + "<i>Voice is at MAX loudness (volume 1000% + Auto-Loud 5).</i>"
+        + "<i>Voice is at MAX loudness (volume 1000% + Auto-Loud 5) and never drops after a pause.</i>"
     )
     rows = []
     if in_group:
