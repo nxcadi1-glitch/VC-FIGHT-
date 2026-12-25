@@ -120,11 +120,12 @@ logging.getLogger("ntgcalls").setLevel(logging.WARNING)
 # ==================== AUDIO SETTINGS ====================
 AUDIO_VER = 7           # bump when defaults change so old saved settings don't override them
 
-# LOUD DEFAULTS (v10 · LIMIT BYPASS):
+# LOUD DEFAULTS (v11 · peak clipping always ON):
 # Every software ceiling has been raised - volume up to 3000%, Auto-Loud up to 10,
-# Compressor up to 10, Overdrive up to 200 - AND a new last stage "☢️ Limit Bypass"
-# (loudness maximizer) sits right before the wire: it shaves the peaks with a soft
-# clipper so the AVERAGE level sits at full scale = the loudest 16-bit PCM can carry.
+# Compressor up to 10, Overdrive up to 200. The loudness maximizer (peak clipping) is
+# NOT a setting - it is built into the engine and runs on every frame right before the
+# wire: it shaves the peaks with a soft clipper so the AVERAGE level sits at full scale
+# = the loudest 16-bit PCM can carry. There is no ON/OFF button for it any more.
 # Denoise stays OFF: the noise gate was the thing that made the voice drop after speech.
 DEFAULT_AUDIO = {
     "volume": 1500,     # % loudness on top of Auto Loudness (100 = unchanged, 3000 = max)
@@ -135,7 +136,6 @@ DEFAULT_AUDIO = {
     "bass": 2,          # dB
     "treble": 4,        # dB
     "limiter": True,    # clean peak limiter (no crackle at high volume)
-    "maximize": 80,     # ☢️ Limit Bypass 0-100: loudness maximizer, 100 = peaks clipped to full scale
     "echo": 0,          # 0-100 (0 = off)
     "echo_delay": 120,  # ms
     "reverb": 0,        # 0-100
@@ -156,34 +156,30 @@ AUDIO_LIMITS = {
     "echo_delay": (20, 2000, 20, " ms", "⏱ Echo delay"),
     "reverb": (0, 100, 5, "%", "🏛 Reverb"),
     "overdrive": (0, 200, 5, "%", "🔥 Overdrive"),
-    "maximize": (0, 100, 5, "%", "☢️ Limit Bypass"),
     "width": (-100, 100, 10, "", "↔️ Stereo width"),
 }
 
 PRESETS = {
     "clear": ("🎙 Clear Voice", {"volume": 700, "agc": 5, "clarity": 6, "denoise": 0, "compress": 4,
                                   "bass": 0, "treble": 3, "echo": 0, "reverb": 0, "overdrive": 0,
-                                  "maximize": 0, "width": 0}),
+                                  "width": 0}),
     "loud": ("🔊 Loud", {"volume": 1200, "agc": 8, "clarity": 6, "denoise": 0, "compress": 8,
                           "bass": 3, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 20,
-                          "maximize": 80, "width": 0}),
+                          "width": 0}),
     "extreme": ("🔥 Extreme", {"volume": 2000, "agc": 10, "clarity": 7, "denoise": 0, "compress": 10,
                                 "bass": 3, "treble": 5, "echo": 0, "reverb": 0, "overdrive": 60,
-                                "maximize": 100, "width": 0}),
+                                "width": 0}),
     "max": ("🚀 MAX VOICE", {"volume": 3000, "agc": 10, "clarity": 6, "denoise": 0, "compress": 10,
                              "bass": 2, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 0,
-                             "maximize": 100, "width": 0}),
-    "bypass": ("☢️ LIMIT BYPASS", {"volume": 3000, "agc": 10, "clarity": 7, "denoise": 0, "compress": 10,
-                                   "bass": 3, "treble": 5, "echo": 0, "reverb": 0, "overdrive": 100,
-                                   "maximize": 100, "width": 0}),
+                             "width": 0}),
     "bass": ("🎸 Bass Boost", {"volume": 1000, "agc": 8, "clarity": 4, "denoise": 0, "compress": 8,
                                 "bass": 10, "treble": 1, "echo": 0, "reverb": 0, "overdrive": 0,
-                                "maximize": 70, "width": 0}),
+                                "width": 0}),
     "hall": ("🏛 Echo Hall", {"volume": 800, "agc": 6, "clarity": 4, "denoise": 0, "compress": 5,
                                "bass": 1, "treble": 1, "echo": 25, "echo_delay": 180, "reverb": 35,
-                               "overdrive": 0, "maximize": 50, "width": 40}),
+                               "overdrive": 0, "width": 40}),
     "flat": ("♻️ Flat / Reset", dict(DEFAULT_AUDIO, volume=100, agc=0, clarity=0, denoise=0, compress=0,
-                                      bass=0, treble=0, overdrive=0, maximize=0)),
+                                      bass=0, treble=0, overdrive=0)),
 }
 
 audio_config: Dict = dict(DEFAULT_AUDIO)
@@ -433,24 +429,21 @@ class AudioProcessor:
             x = np.where(over, np.sign(x) * (knee + span * np.tanh((a - knee) / span)), x)
         return x
 
-    def _maximize(self, x: np.ndarray, amount: int) -> np.ndarray:
-        """☢️ LIMIT BYPASS - loudness maximizer, the very last stage before the wire.
+    def _maximize(self, x: np.ndarray) -> np.ndarray:
+        """Loudness maximizer (peak clipping) - ALWAYS ON, the very last stage before the wire.
 
         16-bit PCM stops at 0 dBFS, so the only way to make it louder is to fill that
         ceiling: instead of keeping the peaks untouched (which leaves the average level
         low = sounds quiet on the other side), every frame is pushed until the AVERAGE
         (RMS) level sits near full scale.  A tanh soft clipper shaves the peaks, which
-        raises the RMS without a hard square-wave crackle.
+        raises the RMS without a hard square-wave crackle.  Not a setting - no off switch.
         """
-        if amount <= 0 or len(x) == 0:
+        if len(x) == 0:
             return x
-        amount = max(0, min(100, int(amount)))
         rms = float(np.sqrt(np.mean(np.square(x)))) / 32768.0
         if rms <= 10 ** (-45 / 20.0):                   # silence / room hiss: never lift the noise floor
             return x
-        # target RMS: -6 dBFS at 50%, right up to -2 dBFS at 100%
-        target_db = -9.0 + 7.0 * (amount / 100.0)
-        target = 10 ** (target_db / 20.0)
+        target = 10 ** (-2.0 / 20.0)                    # target RMS = -2 dBFS (full scale)
         gain = max(1.0, target / rms)                   # only ever boosts, never cuts
         gain = min(gain, 64.0)                          # stop a near-silent frame exploding into noise
         y = np.tanh(x * gain / 32768.0) * 32768.0       # soft clip keeps the peak at full scale
@@ -478,7 +471,7 @@ class AudioProcessor:
         x = self._reverb(x, c["reverb"])
         x = self._width(x, c["width"])
         x = self._limit(x, bool(c["limiter"]))
-        x = self._maximize(x, int(c.get("maximize", 0)))
+        x = self._maximize(x)          # always on - built into the voice, no option
         return np.clip(x, -32768, 32767).astype(np.int16).reshape(-1)
 
 
@@ -1503,12 +1496,12 @@ def screen_home(uid: int, note: Optional[str] = None, chat=None):
         "🎧 <b>AUDIO FORWARDER PRO</b>\n" + LINE + "\n" + note_html(note) +
         f"{dot} <b>{live}</b> live  ·  <b>{online}</b> online  ·  <b>{len(accs)}</b> accounts\n"
         f"📡 Source   <code>{default_source or 'not set'}</code>\n\n"
-        f"🔊 <b>Sound</b>   Volume {c['volume']}%  ·  Auto-Loud {c['agc']}/10  ·  ☢️ Bypass {c.get('maximize', 0)}%\n"
+        f"🔊 <b>Sound</b>   Volume {c['volume']}%  ·  Auto-Loud {c['agc']}/10  ·  ☢️ Peak clip ON\n"
         f"{bar(c['volume'], 0, 3000, 14)}\n"
         f"🎙 Clarity {c['clarity']} dB  ·  🧹 Denoise {c['denoise']}  ·  📈 Comp {c['compress']}\n"
         f"⏱ Uptime   {uptime()}\n" + LINE + "\n"
         + (f"💬 <b>This group</b>   <code>{chat.id}</code>\n" if in_group else "")
-        + "<i>Voice is at MAX loudness (volume 3000% + Auto-Loud 10 + ☢️ Limit Bypass) and never drops after a pause.</i>"
+        + "<i>Peak clipping (loudness maximizer) is always built into the voice and never drops after a pause.</i>"
     )
     rows = []
     if in_group:
@@ -1641,7 +1634,7 @@ def screen_bypass(a: Account, note: Optional[str] = None):
 AUDIO_PAGES = {
     "voice": ("🎙 Voice", ["volume", "agc", "clarity", "denoise", "compress"]),
     "tone": ("🎼 Tone", ["bass", "treble", "width"]),
-    "fx": ("🌀 Effects", ["echo", "echo_delay", "reverb", "overdrive", "maximize"]),
+    "fx": ("🌀 Effects", ["echo", "echo_delay", "reverb", "overdrive"]),
 }
 
 
@@ -1659,10 +1652,7 @@ def screen_audio(page: str, note: Optional[str] = None):
         lines.append(f"🛡 Limiter   <b>{'ON' if on else 'OFF'}</b>  (keeps loud audio clean)")
         rows.append([B(f"🛡 Limiter: {'ON' if on else 'OFF'}", "au:t:limiter", "g" if on else "r")])
     if page == "fx":
-        mx = int(audio_config.get("maximize", 0))
-        lines.append(f"☢️ Limit Bypass   <b>{'ON' if mx > 0 else 'OFF'}</b>  "
-                     f"(loudness maximizer - clips peaks so the voice sits at full scale)")
-        rows.append([B(f"☢️ Limit Bypass: {'ON' if mx > 0 else 'OFF'}", "au:t:maximize", "g" if mx > 0 else "r")])
+        lines.append("☢️ Peak clipping   <b>ALWAYS ON</b>  (built into the voice - no switch)")
     text = (f"🎚 <b>AUDIO STUDIO · {title}</b>\n" + LINE + "\n" + note_html(note) + "\n\n".join(lines) +
             "\n" + LINE + "\n<i>➖ ➕ adjust · tap the middle button to type an exact value.\n"
             "Changes apply live to every account.</i>")
@@ -1675,12 +1665,13 @@ def screen_audio(page: str, note: Optional[str] = None):
 def screen_presets(note: Optional[str] = None):
     text = ("🎯 <b>PRESETS</b>\n" + LINE + "\n" + note_html(note) +
             "🎙 <b>Clear Voice</b> - cleanest speech\n🔊 <b>Loud</b> - strong and clear\n"
-            "🔥 <b>Extreme</b> - maximum loudness + Limit Bypass\n"
-            "🚀 <b>MAX VOICE</b> - volume 3000% + Auto-Loud 10 + Limit Bypass\n"
-            "☢️ <b>LIMIT BYPASS</b> - peak clipping + overdrive: the loudest the format allows\n"
+            "🔥 <b>Extreme</b> - maximum loudness\n"
+            "🚀 <b>MAX VOICE</b> - volume 3000% + Auto-Loud 10\n"
             "🎸 <b>Bass Boost</b> · 🏛 <b>Echo Hall</b>\n"
-            "♻️ <b>Flat</b> - no processing\n" + LINE + "\nDefault is already at maximum loudness.\nTap one to apply it to all accounts instantly.")
-    cols = {"clear": "g", "loud": "b", "extreme": "r", "max": "r", "bypass": "r",
+            "♻️ <b>Flat</b> - no processing\n" + LINE +
+            "\nPeak clipping (loudness maximizer) is always ON in the engine - the loudest the format allows.\n"
+            "Tap one to apply it to all accounts instantly.")
+    cols = {"clear": "g", "loud": "b", "extreme": "r", "max": "r",
             "bass": "b", "hall": "b", "flat": "r"}
     btns = [B(PRESETS[k][0], f"pr:{k}", cols[k]) for k in PRESETS]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
@@ -1717,10 +1708,10 @@ def screen_help():
         "   • <b>🔁 Relay via</b> - audio doosre account (helper) se nikalti hai; helper ko target groups me hona chahiye.\n\n"
         "💡 Every account must be a member of its groups and the voice chats must be running.\n"
         "🎙 Best clarity: <b>Presets → Clear Voice</b>.\n"
-        "🔊 Loudest: <b>Presets → ☢️ LIMIT BYPASS</b> (volume 3000% + Auto-Loud 10 + Limit Bypass 100% + "
-        "Overdrive 100%). <b>🚀 MAX VOICE</b> = volume 3000% + Auto-Loud 10 + Limit Bypass 100%.\n"
-        "☢️ <b>Limit Bypass</b> (Effects page) is the loudness maximizer: it shaves the peaks with a soft "
-        "clipper so the average level sits at full scale - the loudest 16-bit PCM can carry.\n"
+        "🔊 Loudest: <b>Presets → 🚀 MAX VOICE</b> (volume 3000% + Auto-Loud 10).\n"
+        "☢️ Peak clipping (loudness maximizer) is <b>always ON</b> inside the engine - it shaves the peaks with "
+        "a soft clipper so the average level sits at full scale = the loudest 16-bit PCM can carry. "
+        "It has no switch, it runs on every voice frame before the wire.\n"
         "💬 <b>Works in groups too</b> - add the bot to a group, send <code>/start</code> there and use the same "
         "buttons. When the bot asks for a value in a group, <b>reply to its message</b>. "
         "Phone login stays in the private chat only."
@@ -2186,11 +2177,6 @@ async def route(client, cb: CallbackQuery, data: str):
         param = parts[2]
         page = next((k for k, (_, ps) in AUDIO_PAGES.items() if param in ps), "voice")
         if sub == "t":
-            key = parts[2] if len(parts) > 2 else "limiter"
-            if key == "maximize":
-                audio_config["maximize"] = 0 if int(audio_config.get("maximize", 0)) > 0 else 100
-                save_state()
-                return await show(screen_audio("fx"))
             audio_config["limiter"] = not audio_config["limiter"]
             save_state()
             return await show(screen_audio("voice"))
