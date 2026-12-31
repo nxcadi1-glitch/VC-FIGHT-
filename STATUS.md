@@ -1,4 +1,44 @@
+# STATUS — newulimate (TOXIC RELAY — VOICE PRO, Railway)
+- ## 2026-12-31 — v2.0  (MERGED: v1.5 bot + fight_v9 PRO voice engine + mute bypass)
+  - Audio: old FX chain (process_pcm / glitch / LIMIT_BYPASS caps / FX panel) removed.
+    New `VoiceProcessor` (from Audio Forwarder v9 PRO):
+    EQ/clarity -> denoise -> auto-loudness -> compressor -> volume -> drive -> echo ->
+    reverb -> width -> limiter. One processor per account+source.
+  - New `voice_cfg` + `VOICE_LIMITS` + `VOICE_PRESETS` (clear/loud/extreme/max/bass/hall/flat),
+    persisted in MongoDB state as `voice_settings`. Bottom-keyboard modes map to presets:
+    music->bass, fight->extreme, hot->max, clear->clear.
+  - New UI: `🎚 VOICE ENGINE` panel (3 pages: Voice / Tone / Effects, ➖/➕ per setting,
+    Limiter toggle, Presets page). `🎛️ FX PANEL` button and bottom-keyboard
+    `🎛️ CONTROL PANEL` label are gone (label is now `🎚️ VOICE ENGINE`).
+  - New per-account `🛡 MUTE BYPASS` (from v9 PRO):
+      * 🔀 speaker track — send_frame on Device.SPEAKER (auto-fallback to MICROPHONE)
+      * 🛡 auto-unmute — Telethon raw UpdateGroupCallParticipants watch -> call.unmute()
+      * 🔁 relay via helper — helper account joins targets, frames sent via its PyTgCalls
+      * 🕵️ account hide — channels.EditAdminRequest with anonymous=True (+ 'Apply hide now')
+    Persisted in MongoDB state as `bypass_settings`; applied when accounts load/login.
+  - Frame handler: uses v9 `mix_frames` (sum, no /N drop), drops silence frames,
+    respects `is_muted` (MUTE now really pauses audio, UNMUTE resumes).
+  - Removed ~700 lines of dead slash-command code after the v1.5 disabled-return.
+  - Removed old mute_audio loop / _load_mute_audio_pcm / _MUTE_AUDIO_CACHE.
+  - requirements.txt: + scipy>=1.11.0 (EQ filters; engine also works without it).
+  - Tested with local mock harness (58 checks) + extra bypass tests: all pass.
+  - Real Telegram run: redeploy on Railway with the new zip.
+
 # STATUS — newulimate (TOXIC RELAY, Railway)
+- ## 2026-12-31 — v1.5  (slash commands removed, UI-button-only)
+  - `controller` now returns right after `/start` (which opens the button menu) — every `/xxx`
+    command is dead. `SetBotCommandsRequest(commands=[])` clears the "/" command list.
+  - New inline UI: `_ui_main_kb` / `_ui_accounts_kb` / `_ui_account_kb`, `ui_callback` handles
+    all `ui:*` callbacks (menu, accounts, acc detail, add account, logout, mtoggle, vjoin, vleave,
+    screen, screenoff, modes, mute/unmute, status, fx, cancel).
+  - Login wizard is button-driven: ACCOUNTS → ➕ ADD ACCOUNT → name → phone → code → 2FA, with
+    ❌ CANCEL on every step and plain-text input (no `/phone` `/otp` `/2fa`).
+  - Plot: `ui_pending[(chat_id, user_id)]` holds the pending input state; `nav_handler` processes
+    it before the bottom-keyboard mapping.
+  - FX panel "Close" replaced by "⬅️ MENU" (goes back to main menu instead of deleting the message).
+  - Verified with a mocked harness (`.venv` + fake Telegram objects): menu, accounts, add-account
+    wizard incl. 2FA, vjoin, all mode/mute/status/fx buttons, bottom keyboard, cancel, and
+    slash-command rejection all pass. Real Telegram run still happens on Railway.
 - ## 2026-12-31 — v1.4  (bot "started" then hung forever after `Starting TOXIC RELAY bot...`)
   - Root cause A (hang): `Account.start()` called `user.start()` — when a saved session is
     expired/unauthorized Telethon asks for the phone number on stdin, which blocks forever

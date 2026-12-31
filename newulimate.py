@@ -1,10 +1,17 @@
 """
-TOXIC RELAY — MAX LOUD (controlled) + CONTINUOUS AUDIO + CRASH-PROOF
-+ RAID + VOICE PRESETS + PER-TARGET GAIN + AUTO-REJOIN + RATE LIMIT
-+ LIVE BYPASS + MUTE LOOP + OUTPUT MODES
+TOXIC RELAY v2.0 — VOICE PRO  (merged bot)
+
+Do bots ek ho gaye:
+  * ye bot  : button UI, bottom keyboard, MongoDB sessions, screenshare, startup guard
+  * v9 PRO  : clean + loud voice engine (EQ / auto-loudness / compressor / limiter)
+              aur per-account MUTE BYPASS
+              (speaker track · auto-unmute · relay via helper · account hide)
+
+Sab kuch BUTTONS se chalta hai — koi slash command yaad karne ki zaroorat nahi.
 """
 import asyncio
 import io
+from typing import Dict, List, Optional
 import json
 import math
 import os
@@ -23,6 +30,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import numpy as np
+
+try:
+    from scipy.signal import lfilter, sosfilt
+    SCIPY_OK = True
+except ImportError:          # engine still runs, just without EQ / clarity filters
+    SCIPY_OK = False
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
@@ -169,7 +182,7 @@ def fancy_html(text):
     return "".join(out)
 
 
-# ---- bottom reply keyboard (shown in DM and in groups) ----
+# ---- UI: bottom reply keyboard + inline button menus (NO slash commands) ----
 NAV_BUTTONS = [
     [("🚀 HELP / MENU",)],
     [("🟢 VC JOIN",), ("🔴 VC LEAVE",)],
@@ -178,7 +191,7 @@ NAV_BUTTONS = [
     [("🔥 HOT MODE",), ("✨ CLEAR LOUD",)],
     [("🔇 MUTE",), ("🔊 UNMUTE",)],
     [("👤 ACCOUNTS",), ("📊 STATUS",)],
-    [("🎛️ CONTROL PANEL",)],
+    [("🎚️ VOICE ENGINE",)],
 ]
 
 _NAV_MAP = {
@@ -195,10 +208,11 @@ _NAV_MAP = {
     "unmute": "unmute",
     "accounts": "accounts",
     "status": "status",
-    "control panel": "panel", "panel": "panel", "control": "panel",
+    "voice engine": "panel", "control panel": "panel", "panel": "panel", "control": "panel",
 }
 
-nav_pending = {}   # (chat_id, user_id) -> {"acc": name}
+# (chat_id, user_id) -> {"kind": "vjoin"|"addname"|"addphone"|"addotp"|"add2fa", ...}
+ui_pending = {}
 
 
 def _kb_button(label):
@@ -255,141 +269,803 @@ def _nav_key(raw):
 
 
 def _apply_preset(kind):
-    base = {
-        "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
-        "bass": FX_TOP, "treble": FX_TOP,
-        "voiceboost": "on",
-        "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
-        "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
-        "glitch": "off", "glitch_intensity": 50000, "glitch_rate": 50000,
-        "mode": "normal",
-        "voice_preset": "off", "pitch_semitones": 0.0,
-        "ultra_loud": True, "low_latency": True, "max_loud": True,
-    }
-    if kind == "music":
-        base["mode"] = "music"
-    elif kind == "fight":
-        base["mode"] = "fight"
-    elif kind == "clear":
-        base["max_loud"] = False
-    fx.update(base)
+    """Keyboard mode buttons (MUSIC / FIGHT / HOT / CLEAR) -> voice preset."""
+    global voice_mode
+    voice_mode = kind if kind in MODE_PRESET else "normal"
+    apply_voice_preset(MODE_PRESET.get(kind, "max"))
+    _save_voice()
 
 
-async def _nav_vc_join(event):
+# ============================================================
+# BUTTON UI — main menu / accounts / login / controls
+# ============================================================
+
+def _btn(label, data):
+    return Button.inline(fstr(label), data.encode())
+
+
+def _cancel_row(data="ui:cancel"):
+    return [_btn("❌ CANCEL", data)]
+
+
+def _ui_main_text():
+    relays = sum(len(t) for acc in accounts.values() for t in acc.relay_targets.values())
+    vc = voice_cfg
+    return (
+        "🎙️ <b>TOXIC RELAY — VOICE PRO</b>\n\n"
+        f"👤 Accounts: <b>{len(accounts)}</b>   🎧 Relays: <b>{relays}</b>\n"
+        f"🎵 Mode: <b>{voice_mode.upper()}</b>   🔊 Loudness: <b>{vc['volume']}%</b>"
+        f"   🤖 Auto-Loud: <b>{vc['agc']}/5</b>\n\n"
+        "Neeche ke buttons se sab kuch control hota hai — koi command type karne ki zaroorat nahi.\n\n"
+        "🎚 <b>VOICE ENGINE</b> — awaaz ki clarity aur loudness.\n"
+        "🛡 <b>MUTE BYPASS</b> — group mute kare to bhi awaaz chalti rahegi."
+    )
+
+
+def _ui_main_kb():
+    return [
+        [_btn("🎙️ VC JOIN", "ui:vjoin"), _btn("🔴 VC LEAVE", "ui:vleave")],
+        [_btn("🖥️ SCREEN SHARE", "ui:screen"), _btn("🌓 SCREEN OFF", "ui:screenoff")],
+        [_btn("🎵 MUSIC", "ui:mode:music"), _btn("⚔️ FIGHT", "ui:mode:fight")],
+        [_btn("🔥 HOT", "ui:mode:hot"), _btn("✨ CLEAR", "ui:mode:clear")],
+        [_btn("🔇 MUTE", "ui:mute"), _btn("🔊 UNMUTE", "ui:unmute")],
+        [_btn("👤 ACCOUNTS", "ui:accounts"), _btn("🛡 MUTE BYPASS", "ui:bp")],
+        [_btn("🎚 VOICE ENGINE", "ui:voice"), _btn("📊 STATUS", "ui:status")],
+        [_btn("🔄 REFRESH", "ui:menu")],
+    ]
+
+
+def _ui_status_text():
+    lines = ["📊 <b>STATUS</b>", "", f"👤 Accounts: <b>{len(accounts)}</b>"]
+    for name, acc in accounts.items():
+        st = "🟢" if acc.started else "🔴"
+        nrel = sum(len(t) for t in acc.relay_targets.values())
+        lines.append(
+            f"{st} <code>{name}</code> · relays {nrel} "
+            f"{'🔇 paused' if acc.is_muted else '🔊 on'} · 🛡 {acc.bypass_label()}"
+        )
+    vc = voice_cfg
+    lines.append("")
+    lines.append(f"🎵 Mode: <b>{voice_mode}</b> · Preset: <b>{voice_preset}</b>")
+    lines.append(f"🔊 Loudness: <b>{vc['volume']}%</b> · 🤖 Auto-Loud: <b>{vc['agc']}/5</b> · "
+                 f"🎙 Clarity: <b>{vc['clarity']} dB</b>")
+    lines.append(f"📈 Compressor: <b>{vc['compress']}</b> · 🛡 Limiter: "
+                 f"<b>{'ON' if vc.get('limiter') else 'OFF'}</b> · "
+                 f"🧠 DSP: <b>{'full (scipy)' if SCIPY_OK else 'basic'}</b>")
+    lines.append(f"👑 SUDO users: <b>{len(sudo_users)}</b>")
+    return "\n".join(lines)
+
+
+def _ui_accounts_text():
     if not accounts:
-        await _ereply(event, f"📭 Koi account login nahi hai.\nPehle: {PREFIX}login <name>")
+        return (
+            "👤 <b>ACCOUNTS</b>\n\n"
+            "📭 Abhi koi account login nahi hai.\n\n"
+            "Neeche ➕ ADD ACCOUNT dabao — naam, phone, code sab button flow me pucha jayega."
+        )
+    lines = ["👤 <b>ACCOUNTS</b>", ""]
+    for name, acc in accounts.items():
+        st = "🟢" if acc.started else "🔴"
+        uid = acc.me.id if acc.me else "?"
+        nrel = sum(len(t) for t in acc.relay_targets.values())
+        lines.append(
+            f"{st} <code>{name}</code> · ID <code>{uid}</code> · relays {nrel} "
+            f"{'🔇' if acc.is_muted else '🔊'}"
+        )
+    lines.append("")
+    lines.append("Kisi account pe tap karke uske controls kholo.")
+    return "\n".join(lines)
+
+
+def _ui_accounts_kb():
+    rows = []
+    for name, acc in accounts.items():
+        st = "🟢" if acc.started else "🔴"
+        rows.append([_btn(f"{st} {name}", f"ui:acc:{name}")])
+    rows.append([_btn("➕ ADD ACCOUNT", "ui:acc_add")])
+    rows.append([_btn("🛡 MUTE BYPASS", "ui:bp")])
+    rows.append([_btn("🔄 REFRESH", "ui:accounts"), _btn("⬅️ MENU", "ui:menu")])
+    return rows
+
+
+def _ui_account_text(name):
+    acc = _account_by_name(name)
+    if not acc:
+        return f"❌ Account <code>{name}</code> nahi mila."
+    st = "🟢 online" if acc.started else "🔴 offline"
+    uid = acc.me.id if acc.me else "?"
+    nrel = sum(len(t) for t in acc.relay_targets.values())
+    return (
+        f"👤 <b>{name}</b>\n\n"
+        f"Status: <b>{st}</b>\n"
+        f"User ID: <code>{uid}</code>\n"
+        f"Relays: <b>{nrel}</b>\n"
+        f"Audio: <b>{'🔇 paused' if acc.is_muted else '🔊 on'}</b>\n"
+        f"🛡 Mute Bypass: <b>{acc.bypass_label()}</b>"
+    )
+
+
+def _ui_account_kb(name):
+    return [
+        [_btn("🎙️ VC JOIN", f"ui:vjoin:{name}"), _btn("🖥️ SCREEN SHARE", f"ui:screen:{name}")],
+        [_btn("🛡 MUTE BYPASS", f"ui:bp:{name}"), _btn("🔊 TOGGLE MUTE", f"ui:mtoggle:{name}")],
+        [_btn("🚪 LOGOUT", f"ui:logout:{name}")],
+        [_btn("⬅️ ACCOUNTS", "ui:accounts")],
+    ]
+
+
+# ---- 🛡 MUTE BYPASS screens (per account) ----
+
+def _bp_text(acc):
+    h = acc.helper_acc()
+    if h is not None:
+        relay_txt = f"🔁 <b>{h.name}</b> (online)"
+    elif acc.helper:
+        relay_txt = f"🔁 <b>{acc.helper}</b> (offline)"
+    else:
+        relay_txt = "🚫 off"
+    muted_txt = "🚫 <b>muted by group</b>" if acc.server_muted else "✅ not muted"
+    return (
+        f"🛡 <b>MUTE BYPASS</b> · <code>{acc.name}</code>\n\n"
+        f"📶 Group mute: {muted_txt}\n"
+        f"🕵️ Account hide: <b>{'ON' if acc.hide else 'OFF'}</b>\n"
+        f"🔀 Speaker track: <b>{'ON' if acc.bypass else 'OFF'}</b>\n"
+        f"🛡 Auto-Unmute: <b>{'ON' if acc.guard else 'OFF'}</b>  (hits: {acc.guard_hits})\n"
+        f"🔁 Relay via: {relay_txt}\n"
+        f"📤 Frames sent through bypass: <b>{acc.bypass_frames}</b>\n\n"
+        "🕵️ <b>Account hide</b> — target group me account <b>anonymous admin</b> ban jata hai, "
+        "naam ki jagah GROUP dikhta hai. Account ko us group me admin hona chahiye.\n"
+        "🔀 <b>Speaker track</b> — audio SPEAKER (screen-share) track se jata hai, "
+        "group ka mic-mute is par lagta hi nahi.\n"
+        "🛡 <b>Auto-Unmute</b> — group mute kare to khud ko wapas unmute kar leta hai "
+        "(Manage Video Chats right chahiye).\n"
+        "🔁 <b>Relay via</b> — is account ki audio kisi doosre account (helper) se nikalti hai. "
+        "Helper ko target group me member hona chahiye."
+    )
+
+
+def _bp_kb(acc):
+    h = acc.helper_acc()
+    rows = [
+        [_btn(f"🕵️ Account hide: {'ON' if acc.hide else 'OFF'}", f"ui:bpt:{acc.name}:hide")],
+        [_btn(f"🔀 Speaker track: {'ON' if acc.bypass else 'OFF'}", f"ui:bpt:{acc.name}:speaker")],
+        [_btn(f"🛡 Auto-Unmute: {'ON' if acc.guard else 'OFF'}", f"ui:bpt:{acc.name}:guard")],
+        [_btn(f"🔁 Relay via: {h.name if h else 'off'}", f"ui:bpt:{acc.name}:helper")],
+    ]
+    if acc.hide:
+        rows.append([_btn("🕵️ Apply hide now", f"ui:bpa:{acc.name}")])
+    rows.append([_btn("⬅️ Back", f"ui:acc:{acc.name}")])
+    return rows
+
+
+def _bp_pick_kb():
+    rows = []
+    for name, acc in accounts.items():
+        mark = "🛡" if (acc.bypass or acc.guard or acc.helper or acc.hide) else "•"
+        rows.append([_btn(f"{mark} {name}", f"ui:bpm:{name}")])
+    rows.append([_btn("⬅️ MENU", "ui:menu")])
+    return rows
+
+
+async def _ui_prompt_vjoin(event, name):
+    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "vjoin", "acc": name}
+    await _ereply(
+        event,
+        "🎙️ <b>VC JOIN</b>\n\n"
+        f"Account: <code>{name}</code>\n"
+        f"Source chat: <code>{event.chat_id}</code>\n\n"
+        "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)",
+        buttons=[_cancel_row()],
+        parse_mode="html",
+    )
+
+
+async def _ui_vjoin_start(event):
+    if not accounts:
+        await _ereply(
+            event,
+            "📭 Koi account login nahi hai.\nPehle ➕ ADD ACCOUNT dabao.",
+            buttons=[[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]],
+            parse_mode="html",
+        )
         return
     if len(accounts) == 1:
         name = next(iter(accounts))
         acc = accounts[name]
         if not acc.started:
-            await _ereply(event, f"❌ account `{name}` offline hai")
+            await _ereply(event, f"❌ account <code>{name}</code> offline hai", parse_mode="html")
             return
-        nav_pending[(event.chat_id, event.sender_id)] = {"acc": name}
+        await _ui_prompt_vjoin(event, name)
+        return
+    rows = [[_btn(name, f"ui:vjoin:{name}")] for name in accounts]
+    rows.append([_btn("⬅️ MENU", "ui:menu")])
+    await _ereply(event, "🎙️ <b>VC JOIN</b>\n\nAccount choose karo:", buttons=rows, parse_mode="html")
+
+
+async def _ui_vleave(chat_id):
+    results = []
+    any_left = False
+    for name, acc in accounts.items():
+        if chat_id in acc.relay_targets:
+            r = await acc.relay_off(chat_id)
+            results.append(f"{name}: {r}")
+            any_left = True
+    return "\n".join(results) if any_left else "ℹ️ is chat par koi relay active nahi hai"
+
+
+async def _ui_screen_start(chat_id, acc):
+    try:
+        ok, err = await screenshare_start(chat_id, acc)
+    except Exception as e:
+        ok, err = False, f"{type(e).__name__}: {e}"
+    return ok, err
+
+
+async def _ui_screen_off(chat_id):
+    try:
+        return await screenshare_stop(chat_id)
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+async def _ui_screen_start_flow(event):
+    if not accounts:
         await _ereply(
             event,
-            "🎙️ <b>VC JOIN</b>\n\n"
-            f"Account: <code>{name}</code>\n"
-            f"Source chat: <code>{event.chat_id}</code>\n\n"
-            "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)\n"
-            "Cancel: <code>/cancel</code>",
+            "📭 Koi account login nahi hai.\nPehle ➕ ADD ACCOUNT dabao.",
+            buttons=[[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]],
             parse_mode="html",
         )
         return
-    rows = [[Button.inline(fstr(name), f"navjoin:{name}".encode())] for name in accounts]
-    await _ereply(event, "🎙️ <b>VC JOIN</b>\n\nAccount choose karo:", buttons=rows, parse_mode="html")
+    if len(accounts) == 1:
+        name = next(iter(accounts))
+        acc = accounts[name]
+        if not acc.started:
+            await _ereply(event, f"❌ account <code>{name}</code> offline hai", parse_mode="html")
+            return
+        ok, err = await _ui_screen_start(event.chat_id, acc)
+        await _ereply(
+            event,
+            ("🖥️ <b>SCREEN SHARE ON</b>" if ok else f"❌ screen share failed: {err}"),
+            buttons=_ui_main_kb(),
+            parse_mode="html",
+        )
+        return
+    rows = [[_btn(name, f"ui:screen:{name}")] for name in accounts]
+    rows.append([_btn("⬅️ MENU", "ui:menu")])
+    await _ereply(event, "🖥️ <b>SCREEN SHARE</b>\n\nAccount choose karo:", buttons=rows, parse_mode="html")
 
+
+# ---- account add (button flow: name -> phone -> code -> 2FA) ----
+
+async def _ui_add_prompt_name(event):
+    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "addname"}
+    await _ereply(
+        event,
+        "➕ <b>ADD ACCOUNT</b>\n\n"
+        "<b>Step 1/4</b> — Account ka naam bhejo\n"
+        "Sirf a-z, 0-9, _ , - · 2 se 32 characters\n\n"
+        "Example: <code>acc1</code>",
+        buttons=[_cancel_row()],
+        parse_mode="html",
+    )
+
+
+async def _ui_add_prompt_phone(event, name):
+    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "addphone", "name": name}
+    await _ereply(
+        event,
+        f"➕ <b>ADD ACCOUNT — {name}</b>\n\n"
+        "<b>Step 2/4</b> — 📞 Phone number bhejo\n"
+        "Country code ke saath, bina space\n\n"
+        "Example: <code>+91XXXXXXXXXX</code>",
+        buttons=[_cancel_row()],
+        parse_mode="html",
+    )
+
+
+async def _ui_add_prompt_otp(event, name, phone):
+    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "addotp", "name": name}
+    await _ereply(
+        event,
+        f"➕ <b>ADD ACCOUNT — {name}</b>\n\n"
+        "<b>Step 3/4</b> — 🔐 Code bhejo\n"
+        f"Telegram ne <code>{phone}</code> pe code bheja hai (5 digits)\n\n"
+        "Example: <code>12345</code>",
+        buttons=[_cancel_row()],
+        parse_mode="html",
+    )
+
+
+async def _ui_add_prompt_2fa(event, name):
+    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "add2fa", "name": name}
+    await _ereply(
+        event,
+        f"➕ <b>ADD ACCOUNT — {name}</b>\n\n"
+        "<b>Step 4/4</b> — 🔐 2FA password bhejo\n"
+        "Ye aapke Telegram account ka 2-step password hai (code nahi).",
+        buttons=[_cancel_row()],
+        parse_mode="html",
+    )
+
+
+def _ui_clear_pending(key):
+    st = ui_pending.pop(key, None)
+    uid = key[1] if key else None
+    if uid is not None:
+        p = pending_logins.pop(uid, None)
+        if p:
+            try:
+                cl = p.get("client")
+                if cl is not None and cl.is_connected():
+                    asyncio.create_task(cl.disconnect())
+            except Exception:
+                pass
+    return st
+
+
+# ---- callback handler for every "ui:" button ----
+
+async def ui_callback(event, raw):
+    parts = raw.split(":")
+    act = parts[1] if len(parts) > 1 else ""
+    arg = ":".join(parts[2:]) if len(parts) > 2 else ""
+    cid = event.chat_id or (event.message.chat_id if event.message else None)
+    uid = event.sender_id
+    key = (cid, uid)
+
+    async def show(text, kb, toast=None):
+        try:
+            await event.edit(fancy_html(text), buttons=kb, parse_mode="html")
+        except Exception:
+            pass
+        try:
+            await event.answer(fstr(toast) if toast else "")
+        except Exception:
+            pass
+
+    if act == "noop":
+        await event.answer()
+        return
+
+    if act == "menu":
+        ui_pending.pop(key, None)
+        await show(_ui_main_text(), _ui_main_kb())
+        return
+
+    if act == "cancel":
+        _ui_clear_pending(key)
+        await show("❌ cancelled\n\n" + _ui_main_text(), _ui_main_kb(), toast="cancelled")
+        return
+
+    if act == "status":
+        await show(
+            _ui_status_text(),
+            [[_btn("🔄 REFRESH", "ui:status"), _btn("⬅️ MENU", "ui:menu")]],
+        )
+        return
+
+    if act == "accounts":
+        await show(_ui_accounts_text(), _ui_accounts_kb())
+        return
+
+    if act == "acc":
+        name = arg
+        if not _account_by_name(name):
+            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="account not found")
+            return
+        await show(_ui_account_text(name), _ui_account_kb(name))
+        return
+
+    if act == "acc_add":
+        await show(
+            "➕ <b>ADD ACCOUNT</b>\n\n"
+            "<b>Step 1/4</b> — Account ka naam bhejo\n"
+            "Sirf a-z, 0-9, _ , - · 2 se 32 characters\n\n"
+            "Example: <code>acc1</code>",
+            [_cancel_row()],
+        )
+        ui_pending[key] = {"kind": "addname"}
+        return
+
+    if act == "logout":
+        name = arg
+        acc = accounts.pop(name, None)
+        if not acc:
+            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="not found")
+            return
+        try:
+            await acc.relay_off_all()
+        except Exception:
+            pass
+        try:
+            await acc.stop()
+        except Exception:
+            pass
+        data = _session_load()
+        data.pop(name, None)
+        _session_save(data)
+        await show(f"✅ <code>{name}</code> logged out\n\n" + _ui_accounts_text(),
+                   _ui_accounts_kb(), toast="logged out")
+        return
+
+    if act == "mtoggle":
+        name = arg
+        acc = _account_by_name(name)
+        if not acc:
+            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="not found")
+            return
+        acc.is_muted = not acc.is_muted
+        await show(_ui_account_text(name), _ui_account_kb(name),
+                   toast=f"{'muted' if acc.is_muted else 'unmuted'}")
+        return
+
+    if act == "vjoin":
+        if arg:
+            acc = _account_by_name(arg)
+            if not acc or not acc.started:
+                await show("❌ account available nahi hai", _ui_main_kb(), toast="not available")
+                return
+            ui_pending[key] = {"kind": "vjoin", "acc": arg}
+            await show(
+                "🎙️ <b>VC JOIN</b>\n\n"
+                f"Account: <code>{arg}</code>\n"
+                f"Source chat: <code>{cid}</code>\n\n"
+                "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)",
+                [_cancel_row()],
+            )
+            return
+        if not accounts:
+            await show("📭 Koi account login nahi hai.\n\n➕ ADD ACCOUNT dabao.",
+                       [[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]])
+            return
+        if len(accounts) == 1:
+            name = next(iter(accounts))
+            if not accounts[name].started:
+                await show(f"❌ account <code>{name}</code> offline hai", _ui_main_kb())
+                return
+            ui_pending[key] = {"kind": "vjoin", "acc": name}
+            await show(
+                "🎙️ <b>VC JOIN</b>\n\n"
+                f"Account: <code>{name}</code>\n"
+                f"Source chat: <code>{cid}</code>\n\n"
+                "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)",
+                [_cancel_row()],
+            )
+            return
+        rows = [[_btn(name, f"ui:vjoin:{name}")] for name in accounts]
+        rows.append([_btn("⬅️ MENU", "ui:menu")])
+        await show("🎙️ <b>VC JOIN</b>\n\nAccount choose karo:", rows)
+        return
+
+    if act == "vleave":
+        txt = await _ui_vleave(cid)
+        await show(txt, _ui_main_kb(), toast="left")
+        return
+
+    if act == "screen":
+        if arg:
+            acc = _account_by_name(arg)
+            if not acc or not acc.started:
+                await show("❌ account available nahi hai", _ui_main_kb(), toast="not available")
+                return
+            ok, err = await _ui_screen_start(cid, acc)
+            await show(
+                "🖥️ <b>SCREEN SHARE</b>\n\n"
+                f"Account: <code>{arg}</code>\n"
+                + ("✅ Started" if ok else f"❌ Failed: {err}"),
+                _ui_main_kb(),
+                toast="started" if ok else "failed",
+            )
+            return
+        if not accounts:
+            await show("📭 Koi account login nahi hai.\n\n➕ ADD ACCOUNT dabao.",
+                       [[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]])
+            return
+        if len(accounts) == 1:
+            name = next(iter(accounts))
+            acc = accounts[name]
+            if not acc.started:
+                await show(f"❌ account <code>{name}</code> offline hai", _ui_main_kb())
+                return
+            ok, err = await _ui_screen_start(cid, acc)
+            await show(
+                ("🖥️ <b>SCREEN SHARE ON</b>" if ok else f"❌ screen share failed: {err}"),
+                _ui_main_kb(),
+                toast="started" if ok else "failed",
+            )
+            return
+        rows = [[_btn(name, f"ui:screen:{name}")] for name in accounts]
+        rows.append([_btn("⬅️ MENU", "ui:menu")])
+        await show("🖥️ <b>SCREEN SHARE</b>\n\nAccount choose karo:", rows)
+        return
+
+    if act == "screenoff":
+        ok, err = await _ui_screen_off(cid)
+        await show(
+            ("🛑 <b>SCREEN SHARE OFF</b>" if ok else "ℹ️ screen share chal raha hi nahi tha"),
+            _ui_main_kb(),
+            toast="stopped" if ok else "not running",
+        )
+        return
+
+    if act == "mode":
+        kind = arg if arg in ("music", "fight", "hot", "clear") else "hot"
+        _apply_preset(kind)
+        label = {
+            "music": "🎵 MUSIC MODE — Bass Boost preset",
+            "fight": "⚔️ FIGHT MODE — Extreme preset",
+            "hot": "🔥 HOT MODE — MAX VOICE preset",
+            "clear": "✨ CLEAR LOUD — Clear Voice preset",
+        }[kind]
+        await show(label + "\n\n" + _ui_main_text(), _ui_main_kb(), toast=kind)
+        return
+
+    if act == "mute":
+        for a in accounts.values():
+            a.is_muted = True
+        await show(f"🔇 all muted ({len(accounts)}) — audio continues\n\n" + _ui_main_text(),
+                   _ui_main_kb(), toast="muted")
+        return
+
+    if act == "unmute":
+        for a in accounts.values():
+            a.is_muted = False
+        await show(f"🔊 all unmuted ({len(accounts)})\n\n" + _ui_main_text(),
+                   _ui_main_kb(), toast="unmuted")
+        return
+
+    if act == "fx" or act == "voice":
+        page = arg if arg in VOICE_PAGES else "voice"
+        await show(_voice_panel_text(page), _voice_panel(page))
+        return
+
+    if act == "vp":
+        page = arg if arg in VOICE_PAGES else "voice"
+        await show(_voice_panel_text(page), _voice_panel(page))
+        return
+
+    if act == "vx":
+        # arg = "<key>:<+10|-10>"
+        key, page = "", "voice"
+        try:
+            key, delta = arg.split(":", 1)
+            if key in VOICE_LIMITS:
+                vadj(key, delta)
+                lo, hi, step, unit, label = VOICE_LIMITS[key]
+                page = "voice"
+                for pg, (_t, keys) in VOICE_PAGES.items():
+                    if key in keys:
+                        page = pg
+                        break
+        except Exception:
+            pass
+        await show(_voice_panel_text(page), _voice_panel(page))
+        return
+
+    if act == "vt":
+        if arg == "limiter":
+            voice_cfg["limiter"] = not bool(voice_cfg.get("limiter", True))
+            _save_voice()
+        await show(_voice_panel_text("voice"), _voice_panel("voice"))
+        return
+
+    if act == "vpresets":
+        await show(_voice_presets_text(), _voice_presets_kb())
+        return
+
+    if act == "vpr":
+        kind = arg if arg in VOICE_PRESETS else "max"
+        apply_voice_preset(kind)
+        await show(_voice_panel_text("voice"), _voice_panel("voice"), toast=f"preset {kind}")
+        return
+
+    # ---------------- 🛡 MUTE BYPASS ----------------
+    if act == "bp":
+        acc = _account_by_name(arg) if arg else None
+        if acc is None and len(accounts) == 1:
+            acc = next(iter(accounts.values()))
+        if acc is not None:
+            await show(_bp_text(acc), _bp_kb(acc))
+            return
+        if not accounts:
+            await show("📭 Koi account login nahi hai.\n\n➕ ADD ACCOUNT dabao.",
+                       [[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]])
+            return
+        await show("🛡 <b>MUTE BYPASS</b>\n\nAccount choose karo:", _bp_pick_kb())
+        return
+
+    if act == "bpm":
+        acc = _account_by_name(arg)
+        if not acc:
+            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="not found")
+            return
+        await show(_bp_text(acc), _bp_kb(acc))
+        return
+
+    if act == "bpt":
+        name, _, field = arg.partition(":")
+        acc = _account_by_name(name)
+        if not acc:
+            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="not found")
+            return
+        if field == "hide":
+            acc.hide = not acc.hide
+        elif field == "speaker":
+            acc.bypass = not acc.bypass
+        elif field == "guard":
+            acc.guard = not acc.guard
+        elif field == "helper":
+            others = [n for n in accounts if n != name]
+            cur = acc.helper
+            if not others:
+                acc.helper = None
+            elif cur is None or cur not in others:
+                acc.helper = others[0]
+            else:
+                idx = others.index(cur)
+                acc.helper = others[idx + 1] if idx + 1 < len(others) else None
+            if acc.helper:
+                await _sync_helper(acc)
+            else:
+                acc.relay_via.clear()
+        _save_bypass()
+        await show(_bp_text(acc), _bp_kb(acc), toast=f"{field} updated")
+        return
+
+    if act == "bpa":
+        acc = _account_by_name(arg)
+        if not acc:
+            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="not found")
+            return
+        note = await _apply_hide_all(acc)
+        await show(_bp_text(acc) + "\n\n" + note, _bp_kb(acc), toast="hide applied")
+        return
+
+    await event.answer()
+
+
+# ---- plain-text handler: pending inputs (target id / account add) + bottom keyboard ----
 
 async def nav_handler(event):
     raw = (event.raw_text or "").strip()
     if not raw or raw.startswith(PREFIX):
         return
     chat_id = event.chat_id
-    key = (chat_id, event.sender_id)
+    uid = event.sender_id
+    key = (chat_id, uid)
+    txt = _de_fancy(raw).strip()
 
-    # pending: user is sending the target chat id for VC JOIN
-    pend = nav_pending.get(key)
+    pend = ui_pending.get(key)
     if pend:
-        txt = _de_fancy(raw)
-        if txt.strip().lower() in ("cancel", "/cancel"):
-            nav_pending.pop(key, None)
-            await _ereply(event, "❌ cancelled")
+        if not _is_authorized(uid):
             return
-        nums = re.findall(r"-?\d+", txt)
-        if not nums:
-            await _ereply(event, "🎯 Numeric chat ID bhejo (e.g. -1001234567890)\nCancel: /cancel")
+        kind = pend.get("kind")
+
+        if kind == "vjoin":
+            nums = re.findall(r"-?\d+", txt)
+            if not nums:
+                await _ereply(event, "🎯 Numeric chat ID bhejo (e.g. <code>-1001234567890</code>)",
+                              buttons=[_cancel_row()], parse_mode="html")
+                return
+            ui_pending.pop(key, None)
+            acc = _account_by_name(pend.get("acc", ""))
+            if not acc or not acc.started:
+                await _ereply(event, f"❌ account <code>{pend.get('acc')}</code> available nahi hai",
+                              buttons=_ui_main_kb(), parse_mode="html")
+                return
+            targets = [int(x) for x in nums]
+            result = await acc.relay_on(chat_id, None, targets=targets)
+            await _ereply(event, result, buttons=_ui_main_kb(), parse_mode="html")
             return
-        nav_pending.pop(key, None)
-        acc = _account_by_name(pend.get("acc", ""))
-        if not acc or not acc.started:
-            await _ereply(event, f"❌ account `{pend.get('acc')}` available nahi hai")
+
+        if kind == "addname":
+            name = re.sub(r"[^A-Za-z0-9_\-]", "", txt).lower()
+            if not name or len(name) < 2 or len(name) > 32:
+                await _ereply(event, "❌ Naam galat hai.\nSirf a-z, 0-9, _ , - · 2-32 characters.\nDobara bhejo:",
+                              buttons=[_cancel_row()], parse_mode="html")
+                return
+            if name in accounts:
+                await _ereply(event, f"❌ <code>{name}</code> pehle se hai.\nDusra naam bhejo, ya usko pehle LOGOUT karo.",
+                              buttons=[_cancel_row()], parse_mode="html")
+                return
+            await _ui_add_prompt_phone(event, name)
             return
-        targets = [int(x) for x in nums]
-        result = await acc.relay_on(chat_id, None, targets=targets)
-        await _ereply(event, result, parse_mode="html")
+
+        if kind == "addphone":
+            phone = re.sub(r"[\s\-()]", "", txt)
+            if not re.fullmatch(r"\+?\d{7,15}", phone):
+                await _ereply(event, "❌ Phone galat hai. Country code ke saath bhejo.\nExample: <code>+91XXXXXXXXXX</code>",
+                              buttons=[_cancel_row()], parse_mode="html")
+                return
+            name = pend.get("name")
+            st = {
+                "name": name, "phone": phone,
+                "client": TelegramClient(StringSession(), API_ID, API_HASH),
+                "stage": "phone_sent",
+            }
+            pending_logins[uid] = st
+            cl = st["client"]
+            try:
+                if not cl.is_connected():
+                    await asyncio.wait_for(cl.connect(), timeout=45)
+                sent = await asyncio.wait_for(cl.send_code_request(phone), timeout=45)
+                st["phone_code_hash"] = sent.phone_code_hash
+            except Exception as e:
+                pending_logins.pop(uid, None)
+                ui_pending.pop(key, None)
+                await _ereply(event,
+                              f"❌ Code request failed: {type(e).__name__}: {e}\n\n"
+                              "Dobara try karo — ➕ ADD ACCOUNT dabao.",
+                              buttons=[[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]],
+                              parse_mode="html")
+                return
+            await _ui_add_prompt_otp(event, name, phone)
+            return
+
+        if kind == "addotp":
+            code = re.sub(r"\D", "", txt)
+            if not code:
+                await _ereply(event, "🔐 Sirf digits bhejo (code).", buttons=[_cancel_row()], parse_mode="html")
+                return
+            res = await _login_code(uid, code)
+            st = pending_logins.get(uid)
+            if st is None:
+                ui_pending.pop(key, None)
+                await _ereply(event, res, buttons=_ui_accounts_kb(), parse_mode="html")
+                return
+            if st.get("stage") == "password":
+                await _ui_add_prompt_2fa(event, st.get("name", pend.get("name", "")))
+                return
+            await _ereply(event, res, buttons=[_cancel_row()], parse_mode="html")
+            return
+
+        if kind == "add2fa":
+            res = await _login_password(uid, txt)
+            st = pending_logins.get(uid)
+            if st is None:
+                ui_pending.pop(key, None)
+                await _ereply(event, res, buttons=_ui_accounts_kb(), parse_mode="html")
+                return
+            await _ereply(event, res + "\n\nDobara password bhejo:", buttons=[_cancel_row()], parse_mode="html")
+            return
+
         return
 
     act = _nav_key(raw)
     if not act:
         return
-    if not _is_authorized(event.sender_id):
+    if not _is_authorized(uid):
         return
 
     if act == "help":
-        await _ereply(event, menu(), parse_mode="html")
+        await _ereply(event, _ui_main_text(), buttons=_ui_main_kb(), parse_mode="html")
         return
 
     if act == "panel":
-        await _ereply(event, _fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
+        await _ereply(event, _voice_panel_text("voice"), buttons=_voice_panel("voice"),
+                      parse_mode="html")
         return
 
     if act == "vjoin":
-        await _nav_vc_join(event)
+        await _ui_vjoin_start(event)
         return
 
     if act == "vleave":
-        results = []
-        any_left = False
-        for name, acc in accounts.items():
-            if chat_id in acc.relay_targets:
-                r = await acc.relay_off(chat_id)
-                results.append(f"{name}: {r}")
-                any_left = True
-        await _ereply(event, "\n".join(results) if any_left else "ℹ️ is chat par koi relay active nahi hai")
+        txt = await _ui_vleave(chat_id)
+        await _ereply(event, txt, buttons=_ui_main_kb(), parse_mode="html")
         return
 
     if act == "screen":
-        if not accounts:
-            await _ereply(event, f"📭 Koi account login nahi hai.\nPehle: {PREFIX}login <name>")
-            return
-        if len(accounts) == 1:
-            name = next(iter(accounts))
-            acc = accounts[name]
-            if not acc.started:
-                await _ereply(event, f"❌ account `{name}` offline hai")
-                return
-            try:
-                ok, err = await screenshare_start(chat_id, acc)
-            except Exception as e:
-                ok, err = False, f"{type(e).__name__}: {e}"
-            await _ereply(
-                event,
-                "🖥️ <b>SCREEN SHARE ON</b>" if ok else f"❌ screen share failed: {err}",
-                parse_mode="html",
-            )
-            return
-        rows = [[Button.inline(fstr(name), f"navss:{name}".encode())] for name in accounts]
-        await _ereply(event, "🖥️ <b>SCREEN SHARE</b>\n\nAccount choose karo:", buttons=rows, parse_mode="html")
+        await _ui_screen_start_flow(event)
         return
 
     if act == "screenoff":
-        try:
-            ok, err = await screenshare_stop(chat_id)
-        except Exception as e:
-            ok, err = False, f"{type(e).__name__}: {e}"
+        ok, err = await _ui_screen_off(chat_id)
         await _ereply(
             event,
-            "🛑 <b>SCREEN SHARE OFF</b>" if ok else f"ℹ️ screen share chal raha hi nahi tha ({err})",
+            ("🛑 <b>SCREEN SHARE OFF</b>" if ok else f"ℹ️ screen share chal raha hi nahi tha"),
+            buttons=_ui_main_kb(),
             parse_mode="html",
         )
         return
@@ -397,52 +1073,33 @@ async def nav_handler(event):
     if act in ("music", "fight", "hot", "clear"):
         _apply_preset(act)
         label = {
-            "music": "🎵 <b>MUSIC MODE — MAX LOUD</b>",
-            "fight": "⚔️ <b>FIGHT MODE — MAX LOUD</b>",
-            "hot": "🔥 <b>HOT PRESET — MAX LOUD</b>",
-            "clear": "✨ <b>CLEAR PRESET</b>",
-        }[act]
-        await _ereply(event, label, parse_mode="html")
+            "music": "🎵 <b>MUSIC MODE — Bass Boost preset</b>",
+            "fight": "⚔️ <b>FIGHT MODE — Extreme preset</b>",
+            "hot": "🔥 <b>HOT MODE — MAX VOICE preset</b>",
+            "clear": "✨ <b>CLEAR LOUD — Clear Voice preset</b>",
+        }[act] + "\n\n🎚 Voice Engine button se fine-tune kar sakte ho."
+        await _ereply(event, label, buttons=_ui_main_kb(), parse_mode="html")
         return
 
     if act == "mute":
         for a in accounts.values():
             a.is_muted = True
-        await _ereply(event, f"🔇 all muted ({len(accounts)}) — audio continues")
+        await _ereply(event, f"🔇 all muted ({len(accounts)}) — audio continues",
+                      buttons=_ui_main_kb(), parse_mode="html")
         return
 
     if act == "unmute":
         for a in accounts.values():
             a.is_muted = False
-        await _ereply(event, f"🔊 all unmuted ({len(accounts)})")
+        await _ereply(event, f"🔊 all unmuted ({len(accounts)})", buttons=_ui_main_kb(), parse_mode="html")
         return
 
     if act == "accounts":
-        if not accounts:
-            await _ereply(event, f"📭 no accounts. Use {PREFIX}login <name>")
-            return
-        lines = [f"**Accounts** ({len(accounts)})"]
-        for name, acc in accounts.items():
-            status = "🟢" if acc.started else "🔴"
-            uid = acc.me.id if acc.me else "?"
-            nrel = sum(len(t) for t in acc.relay_targets.values())
-            mute = "🔇" if acc.is_muted else "🔊"
-            lines.append(f"{status} `{name}` → id `{uid}` {mute} relays={nrel}")
-        await _ereply(event, "\n".join(lines))
+        await _ereply(event, _ui_accounts_text(), buttons=_ui_accounts_kb(), parse_mode="html")
         return
 
     if act == "status":
-        lines = ["🔥 **TOXIC RELAY**", "", f"Accounts: {len(accounts)}"]
-        for name, acc in accounts.items():
-            st = "🟢" if acc.started else "🔴"
-            nrel = sum(len(t) for t in acc.relay_targets.values())
-            lines.append(f"{st} `{name}` relays={nrel} {'🔇' if acc.is_muted else '🔊'}")
-        lines.append(f"Output mode: {fx.get('output_mode', 'normal')}")
-        lines.append(f"UltraLoud: {fx.get('ultra_loud', True)}")
-        lines.append(f"MaxLoud: {fx.get('max_loud', True)}")
-        lines.append(f"LowLatency: {fx.get('low_latency', True)}")
-        lines.append(f"SUDO users: {len(sudo_users)}")
-        await _ereply(event, "\n".join(lines))
+        await _ereply(event, _ui_status_text(), buttons=_ui_main_kb(), parse_mode="html")
         return
 
 
@@ -521,130 +1178,146 @@ WATCHDOG_INTERVAL = int(os.getenv("WATCHDOG_INTERVAL", "30"))
 rate_limit = {}
 # $fight spam protection — LIMIT_BYPASS=1 (default) turns the cooldown off
 RATE_WINDOW = float(os.getenv("RATE_WINDOW", "0"))
-_MUTE_AUDIO_CACHE = {"pcm": None, "mtime": 0}
 
 # ============================================================
-# AUDIO
+# AUDIO — VOICE ENGINE (PRO)
+#   Chain: mix -> EQ/clarity -> denoise -> auto-loudness -> compressor
+#          -> volume -> drive -> echo -> reverb -> width -> limiter
+#   Clean, loud, aur pause ke baad awaaz kabhi dabti nahi.
 # ============================================================
 
 SAMPLE_RATE = 48000
 CHANNELS = 2
-FX_SCALE = 50000.0
-GAIN_DB_SCALE = 5000.0
+MAX_TARGET_GAIN = float(os.getenv("MAX_TARGET_GAIN", "8"))
 
-# ---- LIMIT BYPASS ----
-# 1 = uncapped loudness chain (default), 0 = original 50000 caps
-LIMIT_BYPASS = os.getenv("LIMIT_BYPASS", "1").strip().lower() not in (
-    "0", "false", "off", "no", "disabled"
-)
-FX_HARD_CAP = float(os.getenv("FX_HARD_CAP", "400000" if LIMIT_BYPASS else "50000"))
-GAIN_MAX = float(os.getenv("GAIN_MAX", "150000" if LIMIT_BYPASS else "50000"))
-MAX_MASTER = float(os.getenv("MAX_MASTER", "400" if LIMIT_BYPASS else "30"))
-MAX_TARGET_GAIN = float(os.getenv("MAX_TARGET_GAIN", "8" if LIMIT_BYPASS else "3"))
-FX_STEP = 2500 if LIMIT_BYPASS else 500
-FX_TOP = FX_HARD_CAP if LIMIT_BYPASS else 50000.0
-AGC_MAX = 90.0 if LIMIT_BYPASS else 40.0
-
-# ============================================================
-# FX SETTINGS
-# ============================================================
-
-fx = {
-    "volume": FX_TOP,
-    "gain": 50000.0,
-    "loudness": FX_TOP,
-    "bass": FX_TOP,
-    "treble": FX_TOP,
-    "voiceboost": "on",
-    "echo": "off",
-    "echo_delay": 50000,
-    "echo_decay": 1.0,
-    "reverb": "off",
-    "reverb_room": 50000,
-    "reverb_damp": 1.0,
-    "glitch": "off",
-    "glitch_intensity": 50000,
-    "glitch_rate": 50000,
-    "mode": "normal",
-    "voice_preset": "off",
-    "pitch_semitones": 0.0,
-    "output_mode": "normal",
-    "ultra_loud": True,
-    "low_latency": True,
-    "max_loud": True,
+# name -> (min, max, step, unit, label)
+VOICE_LIMITS = {
+    "volume": (0, 1000, 10, "%", "🔊 Loudness"),
+    "agc": (0, 5, 1, "", "🤖 Auto Loudness"),
+    "clarity": (0, 10, 1, " dB", "🎙 Clarity"),
+    "denoise": (0, 3, 1, "", "🧹 Denoise"),
+    "compress": (0, 5, 1, "", "📈 Compressor"),
+    "bass": (0, 15, 1, " dB", "🎸 Bass"),
+    "treble": (0, 15, 1, " dB", "✨ Treble"),
+    "echo": (0, 100, 5, "%", "🔁 Echo"),
+    "echo_delay": (20, 2000, 20, " ms", "⏱ Echo delay"),
+    "reverb": (0, 100, 5, "%", "🏛 Reverb"),
+    "overdrive": (0, 100, 5, "%", "🔥 Overdrive"),
+    "width": (-100, 100, 10, "", "↔️ Stereo width"),
 }
 
+VOICE_DEFAULTS = {
+    "volume": 1000,     # % loudness (1000 = maximum)
+    "agc": 5,           # Auto Loudness 0..5 (quiet voice ko upar uthata hai)
+    "clarity": 6,       # dB presence boost + mud cut + rumble filter
+    "denoise": 0,       # 0 off .. 3 strong (0 = voice kabhi drop nahi hoti)
+    "compress": 5,      # 0 off .. 5 strongest
+    "bass": 2,          # dB
+    "treble": 4,        # dB
+    "limiter": True,    # clean peak limiter (loud pe bhi crackle nahi)
+    "echo": 0,          # 0-100
+    "echo_delay": 120,  # ms
+    "reverb": 0,        # 0-100
+    "overdrive": 0,     # 0-100
+    "width": 0,         # -100..100
+}
+
+# one-tap presets: name -> (label, values)
 VOICE_PRESETS = {
-    "robot":    {"pitch": 0,  "bass": 20000, "treble": 40000, "ringmod": True},
-    "deep":     {"pitch": -4, "bass": 50000, "treble": 25000, "ringmod": False},
-    "chipmunk": {"pitch": 6,  "bass": 10000, "treble": 50000, "ringmod": False},
-    "demon":    {"pitch": -6, "bass": 50000, "treble": 30000, "ringmod": False},
-    "echo_king":{"pitch": 0,  "bass": 30000, "treble": 35000, "ringmod": False, "echo": True},
+    "clear": ("🎙 Clear Voice", {"volume": 700, "agc": 5, "clarity": 6, "denoise": 0, "compress": 4,
+                                  "bass": 0, "treble": 3, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
+    "loud": ("🔊 Loud", {"volume": 1000, "agc": 5, "clarity": 6, "denoise": 0, "compress": 5,
+                          "bass": 3, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 20, "width": 0}),
+    "extreme": ("🔥 Extreme", {"volume": 1000, "agc": 5, "clarity": 7, "denoise": 0, "compress": 5,
+                                "bass": 3, "treble": 5, "echo": 0, "reverb": 0, "overdrive": 60, "width": 0}),
+    "max": ("🚀 MAX VOICE", {"volume": 1000, "agc": 5, "clarity": 6, "denoise": 0, "compress": 5,
+                             "bass": 2, "treble": 4, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
+    "bass": ("🎸 Bass Boost", {"volume": 850, "agc": 5, "clarity": 4, "denoise": 0, "compress": 4,
+                                "bass": 10, "treble": 1, "echo": 0, "reverb": 0, "overdrive": 0, "width": 0}),
+    "hall": ("🏛 Echo Hall", {"volume": 800, "agc": 5, "clarity": 4, "denoise": 0, "compress": 4,
+                               "bass": 1, "treble": 1, "echo": 25, "echo_delay": 180, "reverb": 35,
+                               "overdrive": 0, "width": 40}),
+    "flat": ("♻️ Flat / Reset", dict(VOICE_DEFAULTS, volume=100, agc=0, clarity=0, denoise=0,
+                                      compress=0, bass=0, treble=0)),
 }
 
-LIMITS = {
-    "volume":           (0,      FX_HARD_CAP, FX_STEP),
-    "gain":             (-GAIN_MAX, GAIN_MAX, FX_STEP),
-    "loudness":         (0,      FX_HARD_CAP, FX_STEP),
-    "bass":             (0,      FX_HARD_CAP, FX_STEP),
-    "treble":           (0,      FX_HARD_CAP, FX_STEP),
-    "echo_delay":       (50,     50000, 200),
-    "echo_decay":       (0.0,    5.0,   0.05),
-    "reverb_room":      (0,      FX_HARD_CAP, FX_STEP),
-    "reverb_damp":      (0.0,    5.0,   0.05),
-    "glitch_intensity": (0,      50000, 500),
-    "glitch_rate":      (0,      50000, 500),
+# bottom-keyboard mode button -> preset
+MODE_PRESET = {"music": "bass", "fight": "extreme", "hot": "max", "clear": "clear"}
+
+# Voice Engine panel pages: page -> (title, [setting keys])
+VOICE_PAGES = {
+    "voice": ("🎙 Voice", ["volume", "agc", "clarity", "denoise", "compress"]),
+    "tone": ("🎼 Tone", ["bass", "treble", "width"]),
+    "fx": ("🌀 Effects", ["echo", "echo_delay", "reverb", "overdrive"]),
 }
 
+voice_cfg: dict = dict(VOICE_DEFAULTS)
+voice_mode: str = "normal"      # normal / music / fight / hot / clear
+voice_preset: str = "max"       # last preset applied
 
-# ============================================================
-# HELPERS
-# ============================================================
 
 def clamp(value, low, high):
     return max(low, min(high, value))
 
 
-def new_dsp_state():
-    return {
-        "low": [0.0, 0.0],
-        "high_lp": [0.0, 0.0],
-        "pres_lp": [0.0, 0.0],
-        "de_lp": [0.0, 0.0],
-        "air_lp": [0.0, 0.0],
-        "rms": 0.08,
-        "echo_buf_0": None, "echo_buf_1": None,
-        "echo_idx_0": 0, "echo_idx_1": 0,
-        "rev_buf_0_0": None, "rev_buf_0_1": None, "rev_buf_0_2": None,
-        "rev_buf_1_0": None, "rev_buf_1_1": None, "rev_buf_1_2": None,
-        "rev_idx_0_0": 0, "rev_idx_0_1": 0, "rev_idx_0_2": 0,
-        "rev_idx_1_0": 0, "rev_idx_1_1": 0, "rev_idx_1_2": 0,
-    }
+def bar(v, lo, hi, n=10):
+    if hi <= lo:
+        return "▱" * n
+    f = max(0, min(n, round((v - lo) / (hi - lo) * n)))
+    return "▰" * f + "▱" * (n - f)
 
 
-def _fmt_val(key, val):
-    if key in ("echo_decay", "reverb_damp"):
-        return f"{float(val):.2f}"
-    if key == "gain":
-        return f"{float(val)/GAIN_DB_SCALE:+g} dB"
-    return f"{float(val):g}"
+def _save_voice():
+    try:
+        _state_save("voice_settings", {"cfg": dict(voice_cfg), "mode": voice_mode,
+                                       "preset": voice_preset})
+    except Exception:
+        pass
 
 
-def _apply_fx_change(key, delta):
-    if key not in LIMITS:
-        return None
-    lo, hi, _step = LIMITS[key]
-    cur = fx.get(key)
-    if cur is None:
-        cur = lo
-    new = cur + delta
-    new = max(lo, min(hi, new))
-    if isinstance(cur, int) and not isinstance(cur, bool):
-        new = int(round(new))
-    else:
-        new = round(float(new), 2)
-    fx[key] = new
-    return new
+def _load_voice():
+    """Restore saved voice settings (MongoDB) — called once at startup."""
+    global voice_mode, voice_preset
+    try:
+        d = _state_load("voice_settings")
+    except Exception:
+        d = None
+    if not isinstance(d, dict):
+        return
+    cfg = d.get("cfg")
+    if isinstance(cfg, dict):
+        for k, v in cfg.items():
+            if k in VOICE_LIMITS:
+                try:
+                    lo, hi = VOICE_LIMITS[k][0], VOICE_LIMITS[k][1]
+                    voice_cfg[k] = max(lo, min(hi, int(v)))
+                except Exception:
+                    pass
+            elif k == "limiter":
+                voice_cfg["limiter"] = bool(v)
+    voice_mode = d.get("mode") or "normal"
+    voice_preset = d.get("preset") or "max"
+
+
+def apply_voice_preset(kind):
+    """Ek preset live engine pe lagao aur yaad rakho."""
+    global voice_preset
+    if kind not in VOICE_PRESETS:
+        kind = "max"
+    values = dict(VOICE_DEFAULTS)
+    values.update(VOICE_PRESETS[kind][1])
+    voice_cfg.update(values)
+    voice_preset = kind
+    _save_voice()
+
+
+def vadj(key, delta):
+    """Ek voice setting ko delta se badlo (limit ke andar)."""
+    lo, hi, step, unit, label = VOICE_LIMITS[key]
+    cur = int(voice_cfg.get(key, lo))
+    voice_cfg[key] = int(max(lo, min(hi, cur + int(delta))))
+    _save_voice()
+    return voice_cfg[key]
 
 
 def _session_load():
@@ -765,331 +1438,311 @@ def _sudo_save():
 
 
 # ============================================================
-# GLITCH
+# VOICE ENGINE — DSP  (Audio Forwarder v9 PRO)
 # ============================================================
 
-def _apply_glitch(y, st, ch):
-    mode = fx.get("glitch", "off")
-    if mode == "off":
-        return y
-    try:
-        intensity = fx.get("glitch_intensity", 0) / FX_SCALE
-        rate = fx.get("glitch_rate", 0) / FX_SCALE
-
-        if mode == "stutter":
-            if np.random.random() < rate:
-                hold_len = max(1, int(y.size * 0.3 * intensity))
-                hold_len = min(hold_len, y.size)
-                if hold_len < y.size:
-                    y[-hold_len:] = y[-hold_len - 1]
-            return y
-
-        if mode == "bitcrush":
-            bits = max(2, min(16, int(16 - 12 * intensity)))
-            step = 2.0 ** (bits - 1)
-            return np.round(y * step) / step
-
-        if mode == "pitch":
-            factor = 1.0 + intensity * 0.5
-            if factor <= 1.001:
-                return y
-            idx = np.arange(0, y.size, factor).astype(int)
-            idx = idx[idx < y.size]
-            out = np.zeros_like(y)
-            if idx.size > 0:
-                out[:idx.size] = y[idx]
-                if idx.size < y.size:
-                    out[idx.size:] = out[idx.size - 1]
-            return out
-
-        if mode == "ringmod":
-            freq = 30.0 + 200.0 * intensity
-            t = np.arange(y.size) / SAMPLE_RATE
-            mod = np.sin(2 * np.pi * freq * t).astype(np.float32)
-            return y * mod
-
-        if mode == "distort":
-            drive = 1.0 + intensity * 20.0
-            return np.tanh(y * drive) * 0.8
-
-        if mode == "random":
-            if np.random.random() < 0.4:
-                choices = ["stutter", "bitcrush", "pitch", "ringmod", "distort"]
-                chosen = choices[np.random.randint(0, len(choices))]
-                old = fx["glitch"]
-                fx["glitch"] = chosen
-                try:
-                    out = _apply_glitch(y, st, ch)
-                finally:
-                    fx["glitch"] = old
-                return out
-            return y
-    except Exception:
-        return y
-    return y
+# ==================== DSP HELPERS ====================
+def _db(x: float) -> float:
+    return 20.0 * math.log10(max(x, 1e-9))
 
 
-# ============================================================
-# DSP — MAX LOUD (controlled, no harsh clipping)
-# ============================================================
+def biquad_sos(kind: str, f0: float, gain_db: float = 0.0, q: float = 0.707, sr: int = SAMPLE_RATE):
+    """RBJ audio-EQ-cookbook biquad -> one SOS row [b0 b1 b2 1 a1 a2]."""
+    f0 = min(max(f0, 10.0), sr * 0.45)
+    a_lin = 10 ** (gain_db / 40.0)
+    w0 = 2 * math.pi * f0 / sr
+    cs, sn = math.cos(w0), math.sin(w0)
+    alpha = sn / (2 * q)
+    if kind == "peak":
+        b0, b1, b2 = 1 + alpha * a_lin, -2 * cs, 1 - alpha * a_lin
+        a0, a1, a2 = 1 + alpha / a_lin, -2 * cs, 1 - alpha / a_lin
+    elif kind == "lowshelf":
+        s = 2 * math.sqrt(a_lin) * alpha
+        b0 = a_lin * ((a_lin + 1) - (a_lin - 1) * cs + s)
+        b1 = 2 * a_lin * ((a_lin - 1) - (a_lin + 1) * cs)
+        b2 = a_lin * ((a_lin + 1) - (a_lin - 1) * cs - s)
+        a0 = (a_lin + 1) + (a_lin - 1) * cs + s
+        a1 = -2 * ((a_lin - 1) + (a_lin + 1) * cs)
+        a2 = (a_lin + 1) + (a_lin - 1) * cs - s
+    elif kind == "highshelf":
+        s = 2 * math.sqrt(a_lin) * alpha
+        b0 = a_lin * ((a_lin + 1) + (a_lin - 1) * cs + s)
+        b1 = -2 * a_lin * ((a_lin - 1) + (a_lin + 1) * cs)
+        b2 = a_lin * ((a_lin + 1) + (a_lin - 1) * cs - s)
+        a0 = (a_lin + 1) - (a_lin - 1) * cs + s
+        a1 = 2 * ((a_lin - 1) - (a_lin + 1) * cs)
+        a2 = (a_lin + 1) - (a_lin - 1) * cs - s
+    elif kind == "highpass":
+        b0, b1, b2 = (1 + cs) / 2, -(1 + cs), (1 + cs) / 2
+        a0, a1, a2 = 1 + alpha, -2 * cs, 1 - alpha
+    else:
+        raise ValueError(kind)
+    return [b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]
+
+
+def ramp(prev: float, new: float, n: int) -> np.ndarray:
+    """Smooth gain change across a frame -> no clicks."""
+    if abs(new - prev) < 1e-4:
+        return np.full((n, 1), new, dtype=np.float32)
+    return np.linspace(prev, new, n, dtype=np.float32).reshape(-1, 1)
+
+
+class RingDelay:
+    """Vectorised feedback delay line (echo / reverb comb)."""
+
+    def __init__(self, n_samples: int, ch: int, damp: float = 0.0):
+        self.n = max(1, int(n_samples))
+        self.buf = np.zeros((self.n, ch), dtype=np.float32)
+        self.i = 0
+        self.damp = damp
+        self.zi = np.zeros((1, ch), dtype=np.float32)
+
+    def process(self, x: np.ndarray, feedback: float) -> np.ndarray:
+        out = np.empty_like(x)
+        pos, total = 0, len(x)
+        while pos < total:
+            m = min(total - pos, self.n - self.i)
+            d = self.buf[self.i:self.i + m]
+            if self.damp > 0 and SCIPY_OK:
+                d, self.zi = lfilter([1 - self.damp], [1, -self.damp], d, axis=0, zi=self.zi)
+            y = x[pos:pos + m] + d * feedback
+            np.clip(y, -40000, 40000, out=y)
+            self.buf[self.i:self.i + m] = y
+            out[pos:pos + m] = y
+            self.i = (self.i + m) % self.n
+            pos += m
+        return out
+
+
+class VoiceProcessor:
+    """
+    Stateful pipeline - one instance per account stream.
+    Order: mix -> EQ/clarity -> denoise -> auto-loudness -> compress -> volume -> drive -> echo/reverb -> width -> limiter
+    """
+
+    COMB_MS = (29.7, 37.1, 41.1, 43.7)
+
+    def __init__(self, cfg: Dict):
+        self.cfg = cfg
+        self.ch = CHANNELS
+        self._reset_state()
+
+    def _reset_state(self):
+        self._eq_sig = None
+        self._sos = None
+        self._zi = None
+        self.gate_gain = 1.0
+        self.comp_gain = 1.0
+        self.agc_p = None
+        self.agc_db = 0.0
+        self.lim_gain = 1.0
+        self.vol_prev = None
+        self.echo_line: Optional[RingDelay] = None
+        self.echo_len = 0
+        self.combs: List[RingDelay] = []
+
+    # ---------- helpers ----------
+    def _eq(self, x: np.ndarray, c: Dict) -> np.ndarray:
+        if not SCIPY_OK:
+            return x
+        sig = (c["clarity"], c["bass"], c["treble"], x.shape[1])
+        if sig != self._eq_sig:
+            rows = []
+            if c["clarity"] > 0 or c["denoise"] > 0:
+                rows.append(biquad_sos("highpass", 85, q=0.707))
+            if c["clarity"] > 0:
+                rows.append(biquad_sos("peak", 260, -min(c["clarity"] * 0.5, 4), q=1.0))   # mud cut
+                rows.append(biquad_sos("peak", 3200, c["clarity"], q=0.9))                 # presence
+                rows.append(biquad_sos("highshelf", 7500, c["clarity"] * 0.4, q=0.7))      # air
+            if c["bass"] > 0:
+                rows.append(biquad_sos("lowshelf", 110, c["bass"], q=0.7))
+            if c["treble"] > 0:
+                rows.append(biquad_sos("highshelf", 4500, c["treble"], q=0.7))
+            self._sos = np.array(rows, dtype=np.float64) if rows else None
+            self._zi = np.zeros((len(rows), 2, x.shape[1])) if rows else None
+            self._eq_sig = sig
+        if self._sos is None:
+            return x
+        y, self._zi = sosfilt(self._sos, x.astype(np.float64), axis=0, zi=self._zi)
+        return y.astype(np.float32)
+
+    def _gate(self, x: np.ndarray, level: int) -> np.ndarray:
+        thr = (None, -58.0, -50.0, -42.0)[level]
+        if thr is None:
+            self.gate_gain = 1.0
+            return x
+        rms = float(np.sqrt(np.mean(np.square(x)))) / 32768.0
+        # floor 0.85 instead of 0.12: the gate only trims hiss, it never swallows the end of a word
+        target = 1.0 if _db(rms) > thr else 0.85
+        prev = self.gate_gain
+        new = prev + (target - prev) * (0.95 if target > prev else 0.10)   # open instantly, close slow
+        self.gate_gain = new
+        return x * ramp(prev, new, len(x))
+
+    def _agc(self, x: np.ndarray, level: int) -> np.ndarray:
+        """Auto Loudness: lifts quiet voices to one steady strong level.
+        ANTI-DAB: the boost is never cut below the incoming level and it snaps back on the
+        first frame of every new sentence, so a pause can never make the voice go quiet."""
+        if level <= 0:
+            self.agc_db = 0.0
+            self.agc_p = None
+            return x
+        target = (None, -20.0, -17.0, -14.0, -10.0, -6.0)[level]
+        p = float(np.mean(np.square(x)))
+        silent_before = self.agc_p is None or (10.0 * math.log10(max(self.agc_p, 1e-9)) - 90.31) <= -52.0
+        # first frame after a pause: take the real level at once instead of easing up slowly
+        self.agc_p = p if silent_before else 0.35 * self.agc_p + 0.65 * p
+        rms_db = 10.0 * math.log10(max(self.agc_p, 1e-9)) - 90.31      # dBFS (20*log10(32768))
+        prev_db = self.agc_db
+        if rms_db > -52.0:                                              # speech present
+            desired = max(0.0, min(36.0, target - rms_db))              # never below 0 dB = never quieter
+            step = 0.45 if desired > prev_db else 0.25                  # fast up, quick down
+            self.agc_db += (desired - prev_db) * step
+        return x * ramp(10 ** (prev_db / 20.0), 10 ** (self.agc_db / 20.0), len(x))
+
+    def _compress(self, x: np.ndarray, strength: int) -> np.ndarray:
+        if strength <= 0:
+            self.comp_gain = 1.0
+            return x
+        ratio = (1, 1.5, 2.0, 2.5, 3.0, 4.0)[strength]
+        thr_db = -24.0 + strength * 2.0
+        makeup_db = 3.4 * strength
+        rms = float(np.sqrt(np.mean(np.square(x)))) / 32768.0
+        lvl = _db(rms)
+        red = (thr_db - lvl) * (1 - 1 / ratio) if lvl > thr_db else 0.0
+        target = 10 ** ((red + makeup_db) / 20.0)
+        prev = self.comp_gain
+        # fast both ways: after a loud word the gain is back immediately (no 'dab' on the next one)
+        new = prev + (target - prev) * 0.45
+        self.comp_gain = new
+        return x * ramp(prev, new, len(x))
+
+    def _volume(self, x: np.ndarray, vol: int) -> np.ndarray:
+        g = vol / 100.0
+        prev = g if self.vol_prev is None else self.vol_prev
+        self.vol_prev = g
+        return x * ramp(prev, g, len(x))
+
+    @staticmethod
+    def _drive(x: np.ndarray, amount: int) -> np.ndarray:
+        if amount <= 0:
+            return x
+        drive = 1.0 + amount / 5.0
+        wet = np.tanh(x / 32768.0 * drive) / math.tanh(drive) * 32768.0
+        mix = min(1.0, amount / 40.0)
+        return x * (1 - mix) + wet * mix
+
+    def _echo(self, x: np.ndarray, level: int, delay_ms: int) -> np.ndarray:
+        if level <= 0:
+            self.echo_line = None
+            return x
+        n = int(SAMPLE_RATE * delay_ms / 1000)
+        if self.echo_line is None or self.echo_len != n or self.echo_line.buf.shape[1] != x.shape[1]:
+            self.echo_line = RingDelay(n, x.shape[1])
+            self.echo_len = n
+        return self.echo_line.process(x, min(0.85, level / 100.0 * 0.85))
+
+    def _reverb(self, x: np.ndarray, level: int) -> np.ndarray:
+        if level <= 0:
+            self.combs = []
+            return x
+        if not self.combs or self.combs[0].buf.shape[1] != x.shape[1]:
+            self.combs = [RingDelay(SAMPLE_RATE * ms / 1000, x.shape[1], damp=0.35) for ms in self.COMB_MS]
+        fb = 0.70 + 0.20 * level / 100.0
+        wet = sum(c.process(x, fb) - x for c in self.combs) / len(self.combs)
+        return x + wet * min(0.9, 0.25 + level / 130.0)
+
+    @staticmethod
+    def _width(x: np.ndarray, width: int) -> np.ndarray:
+        if width == 0 or x.shape[1] != 2:
+            return x
+        mid = (x[:, 0] + x[:, 1]) * 0.5
+        side = (x[:, 0] - x[:, 1]) * 0.5 * max(0.0, 1.0 + width / 100.0)
+        return np.stack([mid + side, mid - side], axis=1)
+
+    def _limit(self, x: np.ndarray, enabled: bool) -> np.ndarray:
+        ceiling = 32700.0
+        if enabled:
+            peak = float(np.max(np.abs(x))) if len(x) else 0.0
+            target = min(1.0, ceiling / peak) if peak > 0 else 1.0
+            prev = self.lim_gain
+            # clamp down at once, but come straight back up (no quiet tail after a loud word)
+            new = target if target < prev else prev + (target - prev) * 0.45
+            self.lim_gain = new
+            x = x * ramp(prev, new, len(x))
+        # soft knee catches any left-over overshoot - rounded, never harsh crackle
+        knee = 30000.0
+        a = np.abs(x)
+        over = a > knee
+        if np.any(over):
+            span = 32760.0 - knee
+            x = np.where(over, np.sign(x) * (knee + span * np.tanh((a - knee) / span)), x)
+        return x
+
+    # ---------- public ----------
+    def process(self, mixed: np.ndarray, ch: int) -> np.ndarray:
+        """mixed: float32 interleaved samples (int16 scale). Returns int16 interleaved bytes-ready array."""
+        if ch != self.ch:
+            self.ch = ch
+            self._reset_state()
+        c = self.cfg
+        n = (len(mixed) // ch) * ch
+        x = mixed[:n].reshape(-1, ch).astype(np.float32)
+        if len(x) == 0:
+            return mixed.astype(np.int16)
+
+        x = self._eq(x, c)
+        x = self._gate(x, int(c["denoise"]))
+        x = self._agc(x, int(c["agc"]))
+        x = self._compress(x, int(c["compress"]))
+        x = self._volume(x, c["volume"])
+        x = self._drive(x, c["overdrive"])
+        x = self._echo(x, c["echo"], c["echo_delay"])
+        x = self._reverb(x, c["reverb"])
+        x = self._width(x, c["width"])
+        x = self._limit(x, bool(c["limiter"]))
+        return np.clip(x, -32768, 32767).astype(np.int16).reshape(-1)
+
+
+def mix_frames(frames) -> Optional[np.ndarray]:
+    """Sum every speaker (real mixing - no more /N volume drop)."""
+    acc = None
+    for f in frames:
+        try:
+            s = np.frombuffer(f.frame, dtype=np.int16).astype(np.float32)
+        except Exception:
+            continue
+        if acc is None:
+            acc = s
+        elif len(s) == len(acc):
+            acc += s
+    return acc
+
+
 
 def process_pcm(pcm: bytes, source: int) -> bytes:
+    """Ek PCM frame voice engine se guzaaro (har account+source ka apna processor)."""
     if not pcm:
         return pcm
     try:
         usable = len(pcm) - (len(pcm) % 2)
         if usable == 0:
             return pcm
-        samples = np.frombuffer(pcm[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+        samples = np.frombuffer(pcm[:usable], dtype=np.int16).astype(np.float32)
         if samples.size == 0:
             return pcm
         acc = _account_for_source(source)
         if acc is None:
             return pcm
-        st = acc.dsp_states.get(source)
-        if st is None:
-            st = new_dsp_state()
-            acc.dsp_states[source] = st
-        mode = fx.get("mode", "normal")
-
-        if fx.get("low_latency", True):
-            fx["echo"] = "off"
-            fx["reverb"] = "off"
-
-        frame_rms = float(np.sqrt(np.mean(samples * samples)))
-        st["rms"] = st["rms"] * 0.90 + frame_rms * 0.10
-
-        volume = max(0.0, fx["volume"]) / FX_SCALE
-        loudness = max(0.0, fx["loudness"]) / FX_SCALE
-        gain_db = fx["gain"] / GAIN_DB_SCALE
-
-        try:
-            gain_linear = 10.0 ** (gain_db / 20.0)
-        except OverflowError:
-            gain_linear = float("inf") if gain_db > 0 else 0.0
-
-        voice_agc = 1.0
-        if fx["voiceboost"] == "on":
-            if mode == "music":
-                voice_agc = clamp(0.70 / max(st["rms"], 0.004), 6.0, AGC_MAX)
-            elif mode == "fight":
-                voice_agc = clamp(0.70 / max(st["rms"], 0.003), 8.0, AGC_MAX * 1.3)
-            else:
-                voice_agc = clamp(0.65 / max(st["rms"], 0.004), 5.0, AGC_MAX)
-
-        ultra_boost = 1.8 if fx.get("ultra_loud", True) else 1.0
-        max_loud_boost = 3.5 if fx.get("max_loud", True) else 1.0
-        master_raw = gain_linear * volume * loudness * voice_agc * ultra_boost * max_loud_boost
-        master = max(0.01, min(MAX_MASTER, master_raw))
-
-        bass_strength = max(0.0, fx["bass"]) / FX_SCALE
-        treble_strength = max(0.0, fx["treble"]) / FX_SCALE
-
-        if mode == "music":
-            low_cutoff = 75.0
-        elif mode == "fight":
-            low_cutoff = 85.0
-        else:
-            low_cutoff = 80.0
-        low_a = 1.0 - math.exp(-2.0 * math.pi * low_cutoff / SAMPLE_RATE)
-        high_a = 1.0 - math.exp(-2.0 * math.pi * 3400.0 / SAMPLE_RATE)
-        pres_a = 1.0 - math.exp(-2.0 * math.pi * 3000.0 / SAMPLE_RATE)
-        de_a = 1.0 - math.exp(-2.0 * math.pi * 7000.0 / SAMPLE_RATE)
-        air_a = 1.0 - math.exp(-2.0 * math.pi * 10000.0 / SAMPLE_RATE)
-
-        out = np.empty_like(samples)
-
-        for ch in range(CHANNELS):
-            seg = samples[ch::CHANNELS]
-            if seg.size == 0:
-                continue
-
-            low = np.empty_like(seg)
-            prev = st["low"][ch]
-            for i in range(seg.size):
-                prev = prev + low_a * (seg[i] - prev)
-                low[i] = prev
-            st["low"][ch] = prev
-
-            high_lp = np.empty_like(seg)
-            prev = st["high_lp"][ch]
-            for i in range(seg.size):
-                prev = prev + high_a * (seg[i] - prev)
-                high_lp[i] = prev
-            st["high_lp"][ch] = prev
-            high = seg - high_lp
-
-            pres = np.empty_like(seg)
-            prev = st["pres_lp"][ch]
-            for i in range(seg.size):
-                prev = prev + pres_a * (seg[i] - prev)
-                pres[i] = prev
-            st["pres_lp"][ch] = prev
-
-            de = np.empty_like(seg)
-            prev = st["de_lp"][ch]
-            for i in range(seg.size):
-                prev = prev + de_a * (seg[i] - prev)
-                de[i] = prev
-            st["de_lp"][ch] = prev
-
-            air_lp = np.empty_like(seg)
-            prev = st["air_lp"][ch]
-            for i in range(seg.size):
-                prev = prev + air_a * (seg[i] - prev)
-                air_lp[i] = prev
-            st["air_lp"][ch] = prev
-
-            if mode == "music":
-                pres_mix = 0.18
-                air_mix = 0.08
-            elif mode == "fight":
-                pres_mix = 0.30
-                air_mix = 0.12
-            else:
-                pres_mix = 0.22
-                air_mix = 0.10
-
-            y = seg + low * bass_strength + high * treble_strength
-            y = y + (seg - pres) * pres_mix
-            y = y - (seg - de) * 0.06
-            y = y + (seg - air_lp) * air_mix
-
-            out_mode = fx.get("output_mode", "normal")
-            if out_mode == "earbuds":
-                y = y * 1.15
-                y = y + low * 0.25
-            elif out_mode == "earphone":
-                y = y * 1.10
-                y = y + (seg - pres) * 0.15
-
-            y = y * master
-
-            if fx["voiceboost"] == "on":
-                a = np.abs(y)
-                if mode == "music":
-                    thr = 10.0
-                    ratio = 1.3
-                elif mode == "fight":
-                    thr = 6.0
-                    ratio = 2.0
-                else:
-                    thr = 6.0
-                    ratio = 1.5
-                over = a > thr
-                if np.any(over):
-                    y[over] = np.sign(y[over]) * (thr + (a[over] - thr) / ratio)
-
-            if fx.get("echo") == "on" and fx.get("echo_delay", 0) > 0:
-                ds = max(1, int(SAMPLE_RATE * fx["echo_delay"] / 1000))
-                key_buf = f"echo_buf_{ch}"
-                key_idx = f"echo_idx_{ch}"
-                buf = st.get(key_buf)
-                if buf is None or len(buf) != ds:
-                    buf = np.zeros(ds, dtype=np.float32)
-                    st[key_buf] = buf
-                idx = st.get(key_idx, 0)
-                decay = max(0.0, min(0.95, fx.get("echo_decay", 0.35)))
-                for i in range(seg.size):
-                    delayed = buf[idx]
-                    buf[idx] = float(y[i] + delayed * decay)
-                    y[i] = y[i] + delayed * decay
-                    idx = (idx + 1) % ds
-                st[key_idx] = idx
-
-            if fx.get("reverb") == "on" and fx.get("reverb_room", 0) > 0:
-                room = min(1.0, fx["reverb_room"] / FX_SCALE)
-                damp = max(0.0, min(1.0, fx.get("reverb_damp", 0.5)))
-                delays_ms = [45, 75, 110]
-                mix = room * 0.4
-                for n, d_ms in enumerate(delays_ms):
-                    ds = max(1, int(SAMPLE_RATE * d_ms / 1000))
-                    key_buf = f"rev_buf_{ch}_{n}"
-                    key_idx = f"rev_idx_{ch}_{n}"
-                    buf = st.get(key_buf)
-                    if buf is None or len(buf) != ds:
-                        buf = np.zeros(ds, dtype=np.float32)
-                        st[key_buf] = buf
-                    idx = st.get(key_idx, 0)
-                    gain = mix / (n + 1) * (1.0 - damp)
-                    for i in range(seg.size):
-                        delayed = buf[idx]
-                        buf[idx] = float(y[i] + delayed * 0.85)
-                        y[i] = y[i] + delayed * gain
-                        idx = (idx + 1) % ds
-                    st[key_idx] = idx
-
-            if fx.get("glitch", "off") != "off":
-                y = _apply_glitch(y, st, ch)
-
-            semis = fx.get("pitch_semitones", 0.0)
-            if abs(semis) > 0.01:
-                factor = 2.0 ** (semis / 12.0)
-                if factor > 1.0:
-                    idx = np.arange(0, seg.size, factor).astype(int)
-                    idx = idx[idx < seg.size]
-                    tmp = np.zeros_like(y)
-                    if idx.size:
-                        tmp[:idx.size] = y[idx]
-                        tmp[idx.size:] = y[idx.size - 1]
-                    y = tmp
-                else:
-                    inv = 1.0 / factor
-                    idx = np.arange(0, y.size * inv).astype(int)
-                    idx = idx[idx < y.size]
-                    tmp = np.zeros_like(y)
-                    if idx.size:
-                        tmp[:idx.size] = y[idx]
-                        tmp[idx.size:] = y[idx.size - 1]
-                    y = tmp
-
-            # ── MAX LOUD CHAIN ──
-            if fx.get("max_loud", True):
-                if LIMIT_BYPASS:
-                    # NO headroom cut: hard drive → saturation → full-scale brickwall
-                    y = np.tanh(y * 2.0) * 2.0
-                    y = np.tanh(y * 1.6) * 2.4
-                    y = np.tanh(y * 1.3) * 1.8
-                    y = y * 1.6
-                    y = np.clip(y, -1.0, 1.0)
-                    y = np.nan_to_num(y, nan=0.0, posinf=1.0, neginf=-1.0)
-                else:
-                    y = np.tanh(y * 1.5) * 1.3
-                    y = np.tanh(y * 1.2) * 1.2
-                    y = y * 1.5
-                    y = np.clip(y, -0.95, 0.95)
-                    y = y * 1.02
-                    y = np.nan_to_num(y, nan=0.0, posinf=0.95, neginf=-0.95)
-            else:
-                comp_thr = 0.92
-                comp_ratio = 2.5
-                a = np.abs(y)
-                over = a > comp_thr
-                if np.any(over):
-                    y[over] = np.sign(y[over]) * (comp_thr + (a[over] - comp_thr) / comp_ratio)
-                y = np.tanh(y * 1.25) * 1.25
-                y = np.clip(y, -0.99, 0.99)
-                y = y * 1.15
-                y = np.nan_to_num(y, nan=0.0, posinf=0.99, neginf=-0.99)
-
-            out[ch::CHANNELS] = y
-
-        out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
-        if LIMIT_BYPASS:
-            # full-scale brickwall (0 dBFS) + peak maximizer — no -0.95 ceiling
-            if fx.get("max_loud", True) and out.size:
-                peak = float(np.max(np.abs(out)))
-                if peak > 1e-5:
-                    out = out / max(peak, 1e-5)
-                    out = np.clip(out, -1.0, 1.0)
-            else:
-                out = np.clip(out, -1.0, 1.0)
-        else:
-            out = np.clip(out, -0.95, 0.95)
-            out = np.tanh(out * 1.0) * 0.98
-        return (out * 32767.0).astype(np.int16).tobytes()
+        vp = acc.voice_procs.get(source)
+        if vp is None:
+            vp = VoiceProcessor(voice_cfg)
+            acc.voice_procs[source] = vp
+        vp.cfg = voice_cfg
+        out = vp.process(samples, CHANNELS)
+        return np.asarray(out, dtype=np.int16).tobytes()
     except Exception as e:
-        print(f"⚠️ process_pcm err: {type(e).__name__}: {e}", flush=True)
+        print(f"⚠ process_pcm err: {type(e).__name__}: {e}", flush=True)
         return pcm
 
 
@@ -1103,15 +1756,23 @@ class Account:
         self.session_string = session_string
         self.user = TelegramClient(StringSession(session_string), API_ID, API_HASH)
         self.call = None
-        self.relay_targets = {}
-        self.dsp_states = {}
+        self.relay_targets = {}      # source chat -> {target chat: gain}
+        self.voice_procs = {}        # source chat -> VoiceProcessor
+        self.relay_via = {}          # (source, target) -> helper account name
         self.is_muted = False
         self.started = False
         self.handler_registered = False
         self.me = None
         self.last_audio = b""
-        self.mute_audio_pcm = None
-        self._mute_pos = 0
+        # ---- 🛡 MUTE BYPASS (per account) ----
+        self.bypass = False          # 🔀 speaker track
+        self.guard = False           # 🛡 auto-unmute
+        self.helper = None           # 🔁 relay via (doosre account ka naam)
+        self.hide = False            # 🕵️ anonymous admin in target groups
+        self.server_muted = False
+        self.guard_hits = 0
+        self.bypass_frames = 0
+        self._mute_watch_done = False
 
     async def start(self):
         if self.started:
@@ -1125,11 +1786,12 @@ class Account:
             except Exception:
                 pass
             raise RuntimeError(
-                f"account {self.name} session is not authorized — login again with {PREFIX}login {self.name}"
+                f"account {self.name} session is not authorized — ACCOUNTS me jaake dobara ADD karo"
             )
         self.me = await asyncio.wait_for(self.user.get_me(), timeout=30)
         self.call = PyTgCalls(self.user)
         await asyncio.wait_for(self.call.start(), timeout=60)
+        self._start_mute_watch()
         self.started = True
         print(f"🟢 account {self.name} connected (id={self.me.id})", flush=True)
 
@@ -1207,6 +1869,9 @@ class Account:
         lines = [f"🎙️ <b>RELAY ON</b> ({self.name})", f"Source: <code>{source}</code>"]
         for t in all_targets:
             lines.append(f"Target: <code>{t}</code>  gain=<b>{tmap[t]:.2f}</b>")
+        if self.helper:
+            note = await _sync_helper(self)
+            lines.append(f"🔁 {note}")
         return "\n".join(lines)
 
     def set_target_gain(self, source, target, gain):
@@ -1220,6 +1885,8 @@ class Account:
         targets = self.relay_targets.pop(source, None)
         if not targets:
             return "ℹ️ no relay on this source"
+        for key in [k for k in self.relay_via if k[0] == source]:
+            self.relay_via.pop(key, None)
         try:
             await self.call.leave_call(source)
         except Exception:
@@ -1261,6 +1928,122 @@ class Account:
             return f"❌ play failed: {type(e).__name__}: {e}"
 
 
+    # ==================== 🛡 MUTE BYPASS ====================
+    def helper_acc(self):
+        """Jis account se hamari audio nikalti hai (relay helper), agar set + online ho."""
+        if not self.helper:
+            return None
+        h = accounts.get(self.helper)
+        if h is None or h is self or not h.started or h.call is None:
+            return None
+        return h
+
+    def bypass_label(self):
+        if self.helper:
+            h = self.helper_acc()
+            return f"🔁 {h.name}" if h else f"🔁 {self.helper} (offline)"
+        if self.bypass:
+            return "🔀 speaker"
+        if self.guard:
+            return "🛡 auto-unmute"
+        if self.hide:
+            return "🕵️ hide"
+        return "off"
+
+    def _start_mute_watch(self):
+        """Group call participant updates -> pata chalta hai ki group ne hame mute kab kiya."""
+        if self._mute_watch_done:
+            return
+        self._mute_watch_done = True
+        try:
+            from telethon.tl import types as _tt
+        except Exception:
+            return
+
+        async def _on_raw(ev):
+            try:
+                if not isinstance(ev, _tt.UpdateGroupCallParticipants):
+                    return
+                me_id = self.me.id if self.me else 0
+                if not me_id:
+                    return
+                for p in (getattr(ev, "participants", None) or []):
+                    peer = getattr(p, "peer", None)
+                    uid = getattr(peer, "user_id", None)
+                    if uid is None or int(uid) != int(me_id):
+                        continue
+                    muted = bool(getattr(p, "muted", False))
+                    was = self.server_muted
+                    self.server_muted = muted
+                    if muted and not was:
+                        print(f"🔇 [{self.name}] group-muted — bypass={self.bypass_label()}", flush=True)
+                        if self.guard:
+                            asyncio.create_task(self.unmute_self())
+                        if self.helper:
+                            asyncio.create_task(_sync_helper(self))
+                    return
+            except Exception as e:
+                print(f"⚠ [{self.name}] mute watch: {type(e).__name__}: {e}", flush=True)
+
+        try:
+            self.user.add_event_handler(_on_raw, events.Raw(_tt.UpdateGroupCallParticipants))
+        except Exception as e:
+            print(f"⚠ [{self.name}] mute watch not available: {e}", flush=True)
+
+    async def unmute_self(self):
+        """🛡 Auto-Unmute — jis group me 'Manage Video Chats' right ho, wahan khud ko unmute karo."""
+        fn = getattr(self.call, "unmute", None)
+        if fn is None:
+            return False
+        ok = False
+        for cid in list(self.relay_targets.keys()):
+            try:
+                await asyncio.wait_for(fn(cid), timeout=10)
+                ok = True
+            except Exception as e:
+                print(f"⚠ [{self.name}] unmute {cid}: {type(e).__name__}: {e}", flush=True)
+        if ok:
+            self.server_muted = False
+            self.guard_hits += 1
+            print(f"🛡 [{self.name}] auto-unmute ok (#{self.guard_hits})", flush=True)
+        return ok
+
+    async def apply_hide(self, target):
+        """🕵️ Account hide — is account ko target group me ANONYMOUS admin bana do."""
+        from telethon.tl.functions.channels import EditAdminRequest, GetParticipantRequest
+        from telethon.tl.types import ChatAdminRights
+        try:
+            channel = await self.user.get_input_entity(target)
+            me_in = await self.user.get_input_entity("me")
+            rights = None
+            try:
+                res = await self.user(GetParticipantRequest(channel=channel, participant=me_in))
+                part = getattr(res, "participant", None)
+                rights = getattr(part, "admin_rights", None)
+            except Exception:
+                rights = None
+            kw = {}
+            if rights is not None:
+                try:
+                    kw = {k: v for k, v in rights.to_dict().items() if isinstance(v, bool)}
+                except Exception:
+                    kw = {}
+            kw["anonymous"] = True
+            kw.setdefault("manage_call", True)
+            kw.setdefault("delete_messages", True)
+            kw.setdefault("ban_users", True)
+            kw.setdefault("invite_users", True)
+            try:
+                new_rights = ChatAdminRights(**kw)
+            except TypeError:
+                new_rights = ChatAdminRights(anonymous=True, manage_call=True)
+            await self.user(EditAdminRequest(channel=channel, user_id=me_in,
+                                             admin_rights=new_rights, rank=""))
+            return True, "ok"
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+
+
 # ============================================================
 # ACCOUNT REGISTRY
 # ============================================================
@@ -1292,45 +2075,124 @@ def _any_account():
 
 
 # ============================================================
-# MUTE AUDIO LOADER (cached)
+# 🛡 MUTE BYPASS — helpers / persistence
 # ============================================================
 
-def _load_mute_audio_pcm():
-    path = os.path.join(SS_DIR, "mute_audio.ogg")
-    if not os.path.exists(path):
-        return None
+bypass_settings: dict = {}
+
+
+def _save_bypass():
+    data = {}
+    for name, acc in accounts.items():
+        data[name] = {"hide": bool(acc.hide), "bypass": bool(acc.bypass),
+                      "guard": bool(acc.guard), "helper": acc.helper}
     try:
-        mtime = os.path.getmtime(path)
-        if _MUTE_AUDIO_CACHE["pcm"] is not None and _MUTE_AUDIO_CACHE["mtime"] == mtime:
-            return _MUTE_AUDIO_CACHE["pcm"]
-        result = subprocess.run(
-            ["ffmpeg", "-i", path, "-f", "s16le", "-ar", str(SAMPLE_RATE),
-             "-ac", str(CHANNELS), "pipe:1"],
-            capture_output=True, timeout=30,
-        )
-        if result.returncode == 0 and result.stdout:
-            _MUTE_AUDIO_CACHE["pcm"] = result.stdout
-            _MUTE_AUDIO_CACHE["mtime"] = mtime
-            return result.stdout
-    except Exception as e:
-        print(f"mute audio load err: {e}", flush=True)
-    return None
+        _state_save("bypass_settings", data)
+    except Exception:
+        pass
+
+
+def _load_bypass():
+    global bypass_settings
+    try:
+        d = _state_load("bypass_settings")
+    except Exception:
+        d = None
+    bypass_settings = d if isinstance(d, dict) else {}
+
+
+def _apply_bypass_settings(acc):
+    d = bypass_settings.get(acc.name)
+    if not isinstance(d, dict):
+        return
+    acc.hide = bool(d.get("hide", False))
+    acc.bypass = bool(d.get("bypass", False))
+    acc.guard = bool(d.get("guard", False))
+    acc.helper = d.get("helper") or None
+
+
+async def _apply_hide_all(acc):
+    """Is account ke sabhi target groups me anonymous-admin hide lagao."""
+    okc, fails = 0, []
+    for source, tmap in list(acc.relay_targets.items()):
+        for t in list(tmap):
+            ok, msg = await acc.apply_hide(t)
+            if ok:
+                okc += 1
+            else:
+                fails.append(f"{t}: {msg[:70]}")
+    if okc == 0 and not fails:
+        return "ℹ️ Pehle kisi target pe VC JOIN karo, phir hide lagao."
+    out = f"🕵️ Hidden in {okc} group(s)"
+    if fails:
+        out += "\n⚠ " + "\n".join(fails[:3])
+    return out
+
+
+async def _sync_helper(acc):
+    """🔁 Relay via — helper account ko acc ke sab target calls me join karao."""
+    h = acc.helper_acc()
+    if h is None:
+        acc.relay_via.clear()
+        return "helper offline"
+    params = AudioParameters(bitrate=96000, channels=CHANNELS)
+    joined, failed = 0, 0
+    for source, tmap in list(acc.relay_targets.items()):
+        for t in list(tmap):
+            try:
+                ok, err = await h._resolve_entity(t)
+                if not ok:
+                    failed += 1
+                    continue
+                await h.call.play(t, MediaStream(ExternalMedia.AUDIO, params))
+                acc.relay_via[(source, t)] = h.name
+                joined += 1
+            except Exception as e:
+                failed += 1
+                print(f"⚠ helper join {t}: {type(e).__name__}: {e}", flush=True)
+    if joined:
+        print(f"🔁 helper {h.name} carrying {acc.name}: {joined} target(s)", flush=True)
+    return f"helper {h.name}: joined {joined}, failed {failed}"
 
 
 # ============================================================
 # FRAME HANDLER — NON-BLOCKING + CONTINUOUS
 # ============================================================
 
-async def _safe_send(acc, target, audio, targets):
+def _track_device(sender):
+    """🔀 Speaker track jab bypass ON ho (group mic-mute is par lagta hi nahi)."""
+    spk = getattr(Device, "SPEAKER", None)
+    if sender is not None and sender.bypass and spk is not None:
+        return spk
+    return Device.MICROPHONE
+
+
+async def _safe_send(sender, target, audio, targets, device=None):
+    device = device or Device.MICROPHONE
     try:
-        await acc.call.send_frame(target, Device.MICROPHONE, audio)
+        await sender.call.send_frame(target, device, audio)
     except Exception as e:
+        if device != Device.MICROPHONE:
+            try:                              # purani library: speaker track nahi hai
+                await sender.call.send_frame(target, Device.MICROPHONE, audio)
+                return
+            except Exception:
+                pass
         msg = str(e).lower()
         if "not found" in msg or "invalid" in msg:
             targets.pop(target, None)
         else:
-            print(f"[{acc.name}] send_frame({target}): "
-                  f"{type(e).__name__}: {e}", flush=True)
+            print(f"[{sender.name}] send_frame({target}): {type(e).__name__}: {e}", flush=True)
+
+
+def _sender_for(acc, source, target):
+    """Target ka frame kaun bhejega — khud, ya 🔁 helper account."""
+    vname = acc.relay_via.get((source, target))
+    if vname:
+        h = accounts.get(vname)
+        if h is not None and h is not acc and h.started and h.call is not None:
+            return h
+    return acc
 
 
 def _make_frame_handler(acc: Account):
@@ -1340,91 +2202,41 @@ def _make_frame_handler(acc: Account):
             targets = acc.relay_targets.get(source)
             if not targets:
                 return
-
-            has_audio = False
-            mixed = None
-
-            if update.frames:
-                sample_lists = []
-                max_samples = 0
-                for frame in update.frames:
-                    try:
-                        raw = frame.frame
-                        usable = len(raw) - (len(raw) % 2)
-                        if usable == 0:
-                            continue
-                        samples = np.frombuffer(raw[:usable], dtype=np.int16)
-                        if samples.size:
-                            sample_lists.append(samples)
-                            max_samples = max(max_samples, samples.size)
-                    except Exception:
-                        continue
-                if max_samples:
-                    mixed = np.zeros(max_samples, dtype=np.int32)
-                    count = len(sample_lists)
-                    if count > 0:
-                        for samples in sample_lists:
-                            mixed[:samples.size] += samples.astype(np.int32)
-                        mixed //= count
-                        mixed = np.clip(mixed, -32768, 32767).astype(np.int16)
-                        rms = float(np.sqrt(np.mean(
-                            (mixed.astype(np.float32) / 32768.0) ** 2)))
-                        if rms > 0.0005:
-                            has_audio = True
-
-            if not has_audio:
-                try:
-                    if acc.mute_audio_pcm is None:
-                        acc.mute_audio_pcm = _load_mute_audio_pcm()
-                    if acc.mute_audio_pcm:
-                        chunk_size = 3840
-                        total = len(acc.mute_audio_pcm)
-                        if total >= chunk_size:
-                            pos = acc._mute_pos
-                            if pos + chunk_size > total:
-                                pos = 0
-                            chunk = acc.mute_audio_pcm[pos:pos + chunk_size]
-                            acc._mute_pos = pos + chunk_size
-                            if len(chunk) < chunk_size:
-                                chunk = chunk + b"\x00" * (chunk_size - len(chunk))
-                            for t in list(targets.keys()):
-                                try:
-                                    await acc.call.send_frame(t, Device.MICROPHONE, chunk)
-                                except Exception:
-                                    pass
-                except Exception as e:
-                    print(f"[{acc.name}] mute bypass err: {e}", flush=True)
+            if acc.is_muted:      # 🔇 MUTE = audio pause (UNMUTE se wapas chalu)
+                return
+            if not update.frames:
                 return
 
-            # DSP in executor (non-blocking)
+            mixed_f = mix_frames(update.frames)
+            if mixed_f is None or mixed_f.size == 0:
+                return
+            rms = float(np.sqrt(np.mean((mixed_f / 32768.0) ** 2)))
+            if rms < 0.0005:      # silence -> kuch bhejne ki zaroorat nahi
+                return
+            mixed = np.clip(mixed_f, -32768, 32767).astype(np.int16)
+
             try:
                 _ss_audio_feed(mixed.tobytes())
                 loop = asyncio.get_event_loop()
-                audio = await loop.run_in_executor(
-                    DSP_EXECUTOR, process_pcm, mixed.tobytes(), source
-                )
+                audio = await loop.run_in_executor(DSP_EXECUTOR, process_pcm,
+                                                   mixed.tobytes(), source)
                 acc.last_audio = audio
 
-                # Fire-and-forget sends (non-blocking)
                 for t, gain in list(targets.items()):
-                    try:
-                        if abs(gain - 1.0) > 0.01:
-                            arr = (np.frombuffer(audio, dtype=np.int16)
-                                   .astype(np.float32) * gain)
-                            arr = np.clip(arr, -32768, 32767).astype(np.int16).tobytes()
-                            asyncio.create_task(_safe_send(acc, t, arr, targets))
-                        else:
-                            asyncio.create_task(_safe_send(acc, t, audio, targets))
-                    except Exception as e:
-                        print(f"[{acc.name}] send err ({t}): {e}", flush=True)
+                    sender = _sender_for(acc, source, t)
+                    dev = _track_device(sender)
+                    out = audio
+                    if abs(gain - 1.0) > 0.01:
+                        arr = (np.frombuffer(audio, dtype=np.int16).astype(np.float32) * gain)
+                        out = np.clip(arr, -32768, 32767).astype(np.int16).tobytes()
+                    asyncio.create_task(_safe_send(sender, t, out, targets, dev))
+                    if sender is not acc:
+                        acc.bypass_frames += 1
             except Exception as exc:
-                print(f"[{acc.name}] frame_handler: "
-                      f"{type(exc).__name__}: {exc}", flush=True)
+                print(f"[{acc.name}] frame_handler: {type(exc).__name__}: {exc}", flush=True)
 
         except Exception as e:
-            print(f"[{acc.name}] frame_handler FATAL: "
-                  f"{type(e).__name__}: {e}", flush=True)
-            return
+            print(f"[{acc.name}] frame_handler FATAL: {type(e).__name__}: {e}", flush=True)
 
     return frame_handler
 
@@ -2726,7 +3538,7 @@ async def screenshare_stop(chat_id):
 async def _login_code(chat_id, code):
     st = pending_logins.get(chat_id)
     if not st:
-        return f"❌ no login in progress. Start with {PREFIX}login <name>"
+        return "❌ no login in progress. ➕ ADD ACCOUNT dabao."
     client = st["client"]
     try:
         await client.sign_in(
@@ -2740,7 +3552,7 @@ async def _login_code(chat_id, code):
             st["stage"] = "password"
             return (
                 "🔐 <b>2FA password required</b>\n\n"
-                f"Bhejo: <code>{PREFIX}2fa YOUR_PASSWORD</code>"
+                "Apna Telegram 2FA password bhejo."
             )
         return f"❌ sign_in failed: {type(e).__name__}: {e}"
     if not await client.is_user_authorized():
@@ -2753,7 +3565,7 @@ async def _login_code(chat_id, code):
             st["stage"] = "password"
             return (
                 "🔐 <b>2FA password required</b>\n\n"
-                f"Bhejo: <code>{PREFIX}2fa YOUR_PASSWORD</code>"
+                "Apna Telegram 2FA password bhejo."
             )
     return await _login_finish(chat_id, st)
 
@@ -2790,6 +3602,7 @@ async def _login_finish(chat_id, st):
     except Exception:
         pass
     acc = Account(name, session_str)
+    _apply_bypass_settings(acc)
     accounts[name] = acc
     try:
         await acc.start()
@@ -2812,221 +3625,84 @@ async def _login_finish(chat_id, st):
 
 
 # ============================================================
-# FX PANEL
+# VOICE ENGINE PANEL (buttons)
 # ============================================================
 
-def _fx_panel_text():
-    mode = fx.get("mode", "normal")
-    out = fx.get("output_mode", "normal")
-    return fancy_html(
-        f"🎛️ <b>FX Panel</b> — mode <b>{mode.upper()}</b> · out <b>{out}</b>\n"
-        + ("🔥 <b>LIMIT BYPASS ON</b>\n" if LIMIT_BYPASS else "")
-        + f"\n"
-        f"🔊 Volume: <b>{fx['volume']:g}/{FX_HARD_CAP:g}</b>\n"
-        f"📈 Gain: <b>{fx['gain']/GAIN_DB_SCALE:+g} dB</b>\n"
-        f"💥 Loudness: <b>{fx['loudness']:g}/{FX_HARD_CAP:g}</b>\n"
-        f"🎸 Bass: <b>{fx['bass']:g}/{FX_HARD_CAP:g}</b>\n"
-        f"🎵 Treble: <b>{fx['treble']:g}/{FX_HARD_CAP:g}</b>\n"
-        f"🎤 VoiceBoost: <b>{fx['voiceboost']}</b>\n"
-        f"🌀 Echo: <b>{fx['echo']}</b>\n"
-        f"🏛️ Reverb: <b>{fx['reverb']}</b>\n"
-        f"⚡ Glitch: <b>{fx['glitch']}</b>\n"
-        f"🔊 UltraLoud: <b>{fx.get('ultra_loud', True)}</b>\n"
-        f"💥 MaxLoud: <b>{fx.get('max_loud', True)}</b>\n"
-        f"⚡ LowLatency: <b>{fx.get('low_latency', True)}</b>\n"
-        f"🎧 Mode: <b>{out}</b>"
-    )
+def _voice_panel_text(page="voice", note=None):
+    page = page if page in VOICE_PAGES else "voice"
+    title, params = VOICE_PAGES[page]
+    lines = [f"🎚 <b>VOICE ENGINE · {title}</b>", ""]
+    if note:
+        lines.append(note)
+    for p in params:
+        lo, hi, step, unit, label = VOICE_LIMITS[p]
+        v = voice_cfg[p]
+        lines.append(f"{label}   <b>{v}{unit}</b>\n{bar(v, lo, hi, 14)}")
+    if page == "voice":
+        on = bool(voice_cfg.get("limiter", True))
+        lines.append(f"🛡 Limiter   <b>{'ON' if on else 'OFF'}</b>  (loud audio saaf rehti hai)")
+    lines.append("")
+    lines.append(f"🎵 Mode: <b>{voice_mode.upper()}</b> · Preset: <b>{voice_preset}</b>")
+    lines.append("")
+    lines.append("➖ ➕ se adjust karo — change turant sab accounts pe live lagta hai.")
+    return "\n".join(lines)
 
 
-def _fx_panel():
-    st = FX_STEP
-    return [
-        [Button.inline(fstr(f"🔊 {fx['volume']:g}"), b"fx_noop"),
-         Button.inline("−", f"fx:volume:-{st}".encode()),
-         Button.inline("+", f"fx:volume:+{st}".encode())],
-        [Button.inline(fstr(f"📈 {fx['gain']/GAIN_DB_SCALE:+g}dB"), b"fx_noop"),
-         Button.inline("−", f"fx:gain:-{st}".encode()),
-         Button.inline("+", f"fx:gain:+{st}".encode())],
-        [Button.inline(fstr(f"💥 {fx['loudness']:g}"), b"fx_noop"),
-         Button.inline("−", f"fx:loudness:-{st}".encode()),
-         Button.inline("+", f"fx:loudness:+{st}".encode())],
-        [Button.inline(fstr(f"🎸 {fx['bass']:g}"), b"fx_noop"),
-         Button.inline("−", f"fx:bass:-{st}".encode()),
-         Button.inline("+", f"fx:bass:+{st}".encode())],
-        [Button.inline(fstr(f"🎵 {fx['treble']:g}"), b"fx_noop"),
-         Button.inline("−", f"fx:treble:-{st}".encode()),
-         Button.inline("+", f"fx:treble:+{st}".encode())],
-        [Button.inline(fstr(f"🎤 Boost: {fx['voiceboost'].upper()}"), b"fxt:voiceboost")],
-        [Button.inline(fstr(f"⚡ UltraLoud: {fx.get('ultra_loud', True)}"), b"fxt:ultra_loud")],
-        [Button.inline(fstr(f"💥 MaxLoud: {fx.get('max_loud', True)}"), b"fxt:max_loud")],
-        [Button.inline(fstr(f"⚡ LowLatency: {fx.get('low_latency', True)}"), b"fxt:low_latency")],
-        [Button.inline(fstr(f"🎧 Mode: {fx.get('output_mode', 'normal').upper()}"), b"fxt:outmode_cycle")],
-        [Button.inline(fstr("🔄 Refresh"), b"fx_refresh"),
-         Button.inline(fstr("↺ Reset"), b"fx_reset"),
-         Button.inline(fstr("❌ Close"), b"fx_close")],
-    ]
+def _voice_panel(page="voice"):
+    page = page if page in VOICE_PAGES else "voice"
+    rows = []
+    for p in VOICE_PAGES[page][1]:
+        lo, hi, step, unit, label = VOICE_LIMITS[p]
+        v = voice_cfg[p]
+        rows.append([
+            _btn("➖", f"ui:vx:{p}:-{step}"),
+            _btn(f"{label} · {v}{unit}", "ui:noop"),
+            _btn("➕", f"ui:vx:{p}:+{step}"),
+        ])
+    if page == "voice":
+        on = bool(voice_cfg.get("limiter", True))
+        rows.append([_btn(f"🛡 Limiter: {'ON' if on else 'OFF'}", "ui:vt:limiter")])
+    rows.append([_btn(t, f"ui:vp:{k}") for k, (t, _) in VOICE_PAGES.items()])
+    rows.append([_btn("🎯 Presets", "ui:vpresets"), _btn("⬅️ MENU", "ui:menu")])
+    return rows
 
 
-GLITCH_CYCLE = ["off", "stutter", "bitcrush", "pitch", "ringmod", "distort", "random"]
-OUTMODE_CYCLE = ["normal", "earbuds", "earphone"]
+def _voice_presets_text(note=None):
+    lines = ["🎯 <b>VOICE PRESETS</b>", ""]
+    if note:
+        lines.append(note)
+    for _k, (label, _v) in VOICE_PRESETS.items():
+        lines.append(label)
+    lines.append("")
+    lines.append("Koi bhi preset dabao — sab accounts pe turant lag jayega.")
+    return "\n".join(lines)
 
+
+def _voice_presets_kb():
+    keys = list(VOICE_PRESETS)
+    btns = [_btn(VOICE_PRESETS[k][0], f"ui:vpr:{k}") for k in keys]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([_btn("🎚 Voice Engine", "ui:voice"), _btn("⬅️ MENU", "ui:menu")])
+    return rows
+
+
+# ============================================================
+# CALLBACK ROUTER
+# ============================================================
 
 async def fx_callback(event):
+    """Callback router — har button (ui:...) ui_callback me jata hai."""
     try:
         if not _is_authorized(event.sender_id):
             await event.answer(fstr("⛔ not authorized"), alert=True)
             return
         raw = event.data.decode() if isinstance(event.data, bytes) else event.data
-
-        if raw.startswith("navjoin:"):
-            name = raw.split(":", 1)[1]
-            acc = _account_by_name(name)
-            if not acc or not acc.started:
-                await event.answer(fstr("account not available"), alert=True)
-                return
-            cid = event.chat_id or (event.message.chat_id if event.message else None)
-            nav_pending[(cid, event.sender_id)] = {"acc": name}
-            try:
-                await event.edit(fancy_html(
-                    "🎙️ <b>VC JOIN</b>\n\n"
-                    f"Account: <code>{name}</code>\n"
-                    f"Source chat: <code>{cid}</code>\n\n"
-                    "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)\n"
-                    "Cancel: <code>/cancel</code>"
-                ), parse_mode="html")
-            except Exception:
-                pass
-            await event.answer(fstr("send target id"))
+        if raw.startswith("ui:"):
+            await ui_callback(event, raw)
             return
-
-        if raw.startswith("navss:"):
-            name = raw.split(":", 1)[1]
-            acc = _account_by_name(name)
-            if not acc or not acc.started:
-                await event.answer(fstr("account not available"), alert=True)
-                return
-            cid = event.chat_id or (event.message.chat_id if event.message else None)
-            try:
-                ok, err = await screenshare_start(cid, acc)
-            except Exception as e:
-                ok, err = False, f"{type(e).__name__}: {e}"
-            try:
-                await event.edit(fancy_html(
-                    "🖥️ <b>SCREEN SHARE</b>\n\n"
-                    f"Account: <code>{name}</code>\n"
-                    + ("✅ Started" if ok else f"❌ Failed: {err}")
-                ), parse_mode="html")
-            except Exception:
-                pass
-            await event.answer(fstr("started" if ok else "failed"))
-            return
-
-        if raw == "fx_noop":
-            await event.answer()
-            return
-
-        if raw == "fx_refresh":
-            try:
-                await event.edit(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
-            except Exception:
-                pass
-            await event.answer(fstr("refreshed"))
-            return
-
-        if raw == "fx_close":
-            try:
-                await event.delete()
-            except Exception:
-                pass
-            await event.answer(fstr("closed"))
-            return
-
-        if raw == "fx_reset":
-            fx.update({
-                "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
-                "bass": FX_TOP, "treble": FX_TOP,
-                "voiceboost": "on",
-                "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
-                "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
-                "glitch": "off", "glitch_intensity": 50000, "glitch_rate": 50000,
-                "mode": "normal",
-                "voice_preset": "off", "pitch_semitones": 0.0,
-                "output_mode": "normal",
-                "ultra_loud": True,
-                "low_latency": True,
-                "max_loud": True,
-            })
-            try:
-                await event.edit(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
-            except Exception:
-                pass
-            await event.answer(fstr("reset to MAX defaults"))
-            return
-
-        if raw.startswith("fxt:"):
-            key = raw.split(":", 1)[1]
-            if key == "voiceboost":
-                fx["voiceboost"] = "off" if fx.get("voiceboost") == "on" else "on"
-                note = f"voiceboost {fx['voiceboost']}"
-            elif key == "ultra_loud":
-                fx["ultra_loud"] = not fx.get("ultra_loud", True)
-                note = f"ultra_loud {fx['ultra_loud']}"
-            elif key == "max_loud":
-                fx["max_loud"] = not fx.get("max_loud", True)
-                note = f"max_loud {fx['max_loud']}"
-            elif key == "low_latency":
-                fx["low_latency"] = not fx.get("low_latency", True)
-                note = f"low_latency {fx['low_latency']}"
-            elif key == "outmode_cycle":
-                cur = fx.get("output_mode", "normal")
-                idx = OUTMODE_CYCLE.index(cur) if cur in OUTMODE_CYCLE else 0
-                fx["output_mode"] = OUTMODE_CYCLE[(idx + 1) % len(OUTMODE_CYCLE)]
-                note = f"mode {fx['output_mode']}"
-            elif key == "glitch_cycle":
-                cur = fx.get("glitch", "off")
-                idx = GLITCH_CYCLE.index(cur) if cur in GLITCH_CYCLE else 0
-                fx["glitch"] = GLITCH_CYCLE[(idx + 1) % len(GLITCH_CYCLE)]
-                note = f"glitch {fx['glitch']}"
-            elif key == "echo":
-                fx["echo"] = "off" if fx.get("echo") == "on" else "on"
-                note = f"echo {fx['echo']}"
-            elif key == "reverb":
-                fx["reverb"] = "off" if fx.get("reverb") == "on" else "on"
-                note = f"reverb {fx['reverb']}"
-            else:
-                note = "?"
-            try:
-                await event.edit(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
-            except Exception:
-                pass
-            await event.answer(fstr(note))
-            return
-
-        if raw.startswith("fx:"):
-            parts = raw.split(":")
-            if len(parts) != 3:
-                await event.answer()
-                return
-            key = parts[1]
-            try:
-                delta = float(parts[2])
-            except ValueError:
-                await event.answer()
-                return
-            new = _apply_fx_change(key, delta)
-            if new is None:
-                await event.answer(fstr("unknown fx"))
-                return
-            try:
-                await event.edit(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
-            except Exception:
-                pass
-            await event.answer(fstr(f"{key} = {_fmt_val(key, new)}"))
-            return
-
         await event.answer()
     except Exception as e:
-        print(f"❌ fx_callback err: {type(e).__name__}: {e}", flush=True)
+        print(f"❌ callback err: {type(e).__name__}: {e}", flush=True)
 
 
 # ============================================================
@@ -3067,816 +3743,18 @@ async def _controller_inner(event):
 
     words = text.split()
     if words and words[0].lower().split("@", 1)[0] in {"/start", "/help"}:
-        await _ereply(event, menu(), parse_mode="html")
+        await _ereply(event, _ui_main_text(), buttons=_ui_main_kb(), parse_mode="html")
         return
 
     if not text.startswith(PREFIX):
         return
-    parts = text[len(PREFIX):].split()
-    if not parts:
-        return
-    cmd = parts[0].lower().split("@", 1)[0]
-    args = parts[1:]
 
-    if cmd == "cancel":
-        nav_pending.pop((event.chat_id, sender_id), None)
-        await _ereply(event, "❌ cancelled")
-        return
-    print(f"⌨️  {PREFIX}{cmd} from {sender_id}: {args[:3]}", flush=True)
-
-    if not OWNER_ID and cmd in {"login", "phone", "otp", "2fa"}:
-        OWNER_ID = sender_id
-        OWNER_IDS.add(sender_id)
-        print(f"👑 Owner auto-set: {OWNER_ID}", flush=True)
-
-    if cmd in {"music", "song", "beat"}:
-        fx.update({
-            "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
-            "bass": FX_TOP, "treble": FX_TOP,
-            "voiceboost": "on",
-            "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
-            "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
-            "glitch": "off", "glitch_intensity": 50000, "glitch_rate": 50000,
-            "mode": "music",
-            "voice_preset": "off", "pitch_semitones": 0.0,
-            "ultra_loud": True, "low_latency": True, "max_loud": True,
-        })
-        await _ereply(event, "🎵 <b>MUSIC MODE — MAX LOUD</b>")
-        return
-
-    if cmd in {"fight", "battle", "war"}:
-        fx.update({
-            "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
-            "bass": FX_TOP, "treble": FX_TOP,
-            "voiceboost": "on",
-            "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
-            "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
-            "glitch": "off", "glitch_intensity": 50000, "glitch_rate": 50000,
-            "mode": "fight",
-            "voice_preset": "off", "pitch_semitones": 0.0,
-            "ultra_loud": True, "low_latency": True, "max_loud": True,
-        })
-        await _ereply(event, "⚔️ <b>FIGHT MODE — MAX LOUD</b>")
-        return
-
-    if cmd in {"hot", "loud"}:
-        fx.update({
-            "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
-            "bass": FX_TOP, "treble": FX_TOP,
-            "voiceboost": "on",
-            "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
-            "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
-            "glitch": "off", "glitch_intensity": 50000, "glitch_rate": 50000,
-            "mode": "normal",
-            "voice_preset": "off", "pitch_semitones": 0.0,
-            "ultra_loud": True, "low_latency": True, "max_loud": True,
-        })
-        await _ereply(event, "🔥 <b>HOT PRESET — MAX LOUD</b>")
-        return
-
-    if cmd == "clear":
-        fx.update({
-            "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
-            "bass": FX_TOP, "treble": FX_TOP,
-            "voiceboost": "on",
-            "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
-            "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
-            "glitch": "off", "glitch_intensity": 50000, "glitch_rate": 50000,
-            "mode": "normal",
-            "voice_preset": "off", "pitch_semitones": 0.0,
-            "ultra_loud": True, "low_latency": True, "max_loud": False,
-        })
-        await _ereply(event, "✨ <b>CLEAR PRESET</b>")
-        return
-
-    if cmd == "cleanloud":
-        fx.update({
-            "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
-            "bass": FX_TOP, "treble": FX_TOP,
-            "voiceboost": "on",
-            "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
-            "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
-            "glitch": "off", "glitch_intensity": 50000, "glitch_rate": 50000,
-            "mode": "normal",
-            "voice_preset": "off", "pitch_semitones": 0.0,
-            "ultra_loud": True, "low_latency": True, "max_loud": True,
-        })
-        await _ereply(event, 
-            "✨ <b>MAX LOUD PRESET</b>\n\n"
-            "• Volume MAX + Gain MAX\n"
-            "• Ultra boost ON (1.8x)\n"
-            "• Max loud ON (controlled)\n"
-            "• AGC 6-40x\n"
-            "• Zero delay\n"
-            "• Smooth limiter (no harsh clipping)"
-        )
-        return
-
-    if cmd in {"mode", "outmode"}:
-        if not args:
-            cur = fx.get("output_mode", "normal")
-            await _ereply(event, 
-                f"🎧 <b>Output Mode</b>\n\nCurrent: <b>{cur}</b>\n\n"
-                f"• <code>{PREFIX}mode normal</code> — phone speaker\n"
-                f"• <code>{PREFIX}mode earbuds</code> — bass + clarity\n"
-                f"• <code>{PREFIX}mode earphone</code> — vocal forward\n",
-                parse_mode="html",
-            )
-            return
-        m = args[0].lower()
-        if m not in ("normal", "earbuds", "earphone"):
-            await _ereply(event, "❌ mode must be: normal, earbuds, earphone")
-            return
-        fx["output_mode"] = m
-        emoji = {"normal": "📱", "earbuds": "🎧", "earphone": "🎵"}[m]
-        await _ereply(event, f"{emoji} Output mode = <b>{m}</b>", parse_mode="html")
-        return
-
-    if cmd == "ultraloud":
-        fx["ultra_loud"] = not fx.get("ultra_loud", True)
-        state = "ON" if fx["ultra_loud"] else "OFF"
-        await _ereply(event, f"🔊 Ultra Loud = <b>{state}</b>", parse_mode="html")
-        return
-
-    if cmd == "maxloud":
-        fx["max_loud"] = not fx.get("max_loud", True)
-        state = "ON" if fx["max_loud"] else "OFF"
-        await _ereply(event, 
-            f"💥 <b>MAX LOUD</b> = <b>{state}</b>\n\n"
-            f"• Controlled saturation\n"
-            f"• Smooth limiter (no harsh clipping)\n"
-            f"• Ceiling 0.95 (safe)",
-            parse_mode="html",
-        )
-        return
-
-    if cmd == "lowlatency":
-        fx["low_latency"] = not fx.get("low_latency", True)
-        state = "ON" if fx["low_latency"] else "OFF"
-        await _ereply(event, f"⚡ Low Latency = <b>{state}</b>", parse_mode="html")
-        return
-
-    if cmd == "raid":
-        if len(args) < 3:
-            await _ereply(event, f"Usage: {PREFIX}raid <account> <target1> <target2> ...")
-            return
-        name = args[0]
-        acc = _account_by_name(name)
-        if not acc or not acc.started:
-            await _ereply(event, f"❌ account `{name}` not available")
-            return
-        try:
-            targets = [int(x) for x in args[1:]]
-        except ValueError:
-            await _ereply(event, "❌ all targets must be numeric chat ids")
-            return
-        source = event.chat_id
-        fx.update({
-            "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
-            "bass": FX_TOP, "treble": FX_TOP,
-            "voiceboost": "on",
-            "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
-            "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
-            "glitch": "random", "glitch_intensity": 30000, "glitch_rate": 25000,
-            "mode": "fight",
-            "voice_preset": "off", "pitch_semitones": 0.0,
-            "ultra_loud": True, "low_latency": True, "max_loud": True,
-        })
-        result = await acc.relay_on(source, None, targets=targets)
-
-        async def _raid_stop(acc_ref, src):
-            await asyncio.sleep(300)
-            if src in acc_ref.relay_targets:
-                try:
-                    await acc_ref.relay_off(src)
-                except Exception:
-                    pass
-
-        asyncio.create_task(_raid_stop(acc, source))
-        await _ereply(event, f"⚔️ <b>RAID MODE ACTIVE</b>\n\n{result}\n\n⏱️ Auto-stop 5 min")
-        return
-
-    if cmd == "livebypass":
-        if len(args) < 2:
-            await _ereply(event, 
-                f"Usage: {PREFIX}livebypass <shadow_account> <target>\n"
-                f"Example: {PREFIX}livebypass shadow -1001234567890"
-            )
-            return
-        shadow_name, target_s = args[0], args[1]
-        shadow_acc = _account_by_name(shadow_name)
-        if not shadow_acc or not shadow_acc.started:
-            await _ereply(event, f"❌ shadow account `{shadow_name}` not available")
-            return
-        try:
-            target = int(target_s)
-        except ValueError:
-            await _ereply(event, "❌ target numeric")
-            return
-        r1 = await shadow_acc.shadow_join(event.chat_id)
-        if "❌" in r1:
-            await _ereply(event, f"Shadow join failed: {r1}")
-            return
-        r2 = await shadow_acc.relay_on(event.chat_id, target)
-        await _ereply(event, 
-            f"✅ <b>LIVE BYPASS ACTIVE</b>\n\n"
-            f"Shadow: <code>{shadow_name}</code>\n"
-            f"Target: <code>{target}</code>\n\n"
-            f"🎤 Phone 1 (main) se bolo, Phone 2 (shadow) mic on rakho.",
-            parse_mode="html"
-        )
-        return
-
-    if cmd == "setmuteaudio":
-        if not event.reply_to_msg_id:
-            await _ereply(event, f"Reply to an audio/voice file with `{PREFIX}setmuteaudio`")
-            return
-        reply = await event.get_reply_message()
-        if not reply or not reply.media:
-            await _ereply(event, "❌ reply must be audio/voice")
-            return
-        path = os.path.join(SS_DIR, "mute_audio.ogg")
-        try:
-            await reply.download_media(file=path)
-            size = os.path.getsize(path)
-            _MUTE_AUDIO_CACHE["pcm"] = None
-            _MUTE_AUDIO_CACHE["mtime"] = 0
-            for acc in accounts.values():
-                acc.mute_audio_pcm = None
-                acc._mute_pos = 0
-            await _ereply(event, f"✅ mute audio saved\nSize: {size/1024:.1f} KB")
-        except Exception as e:
-            await _ereply(event, f"❌ download failed: {e}")
-        return
-
-    if cmd == "login":
-        if not _is_authorized(sender_id):
-            await _ereply(event, "⛔ not authorized")
-            return
-        if len(args) < 1:
-            await _ereply(event, f"Usage: {PREFIX}login <name>")
-            return
-        raw_name = args[0]
-        name = re.sub(r"[^A-Za-z0-9_\-]", "", raw_name.strip()).lower()
-        if not name or len(name) < 2 or len(name) > 32:
-            await _ereply(event, "❌ Invalid name. Allowed: A-Z, a-z, 0-9, _, -. Length 2-32.")
-            return
-        if name in accounts:
-            await _ereply(event, f"❌ account `{name}` already exists. Use {PREFIX}logout {name} first.")
-            return
-        pending_logins[sender_id] = {
-            "name": name, "phone": None,
-            "client": TelegramClient(StringSession(), API_ID, API_HASH),
-            "stage": "waiting_phone",
-        }
-        await _ereply(event, 
-            f"🔐 <b>Login start: {name}</b>\n\nBhejo: <code>{PREFIX}phone +91XXXXXXXXXX</code>",
-            parse_mode="html",
-        )
-        return
-
-    if cmd == "phone":
-        if not args:
-            await _ereply(event, f"Usage: {PREFIX}phone +91XXXXXXXXXX")
-            return
-        if sender_id not in pending_logins:
-            await _ereply(event, f"❌ no login started. First: {PREFIX}login <name>")
-            return
-        phone = args[0].strip()
-        pending_logins[sender_id]["phone"] = phone
-        pending_logins[sender_id]["stage"] = "phone_sent"
-        client = pending_logins[sender_id]["client"]
-        try:
-            if not client.is_connected():
-                await client.connect()
-            sent = await client.send_code_request(phone)
-            pending_logins[sender_id]["phone_code_hash"] = sent.phone_code_hash
-        except Exception as e:
-            pending_logins.pop(sender_id, None)
-            await _ereply(event, f"❌ send_code_request failed: {type(e).__name__}: {e}")
-            return
-        await _ereply(event, f"✅ Phone: `{phone}` — code requested.\nPhir bhejo: `{PREFIX}otp 12345`")
-        return
-
-    if cmd == "otp":
-        if not args:
-            await _ereply(event, f"Usage: {PREFIX}otp 12345")
-            return
-        st = pending_logins.get(sender_id)
-        if not st:
-            await _ereply(event, "❌ no login in progress.")
-            return
-        result = await _login_code(sender_id, args[0].strip())
-        await _ereply(event, result, parse_mode="html")
-        return
-
-    if cmd == "2fa":
-        if not args:
-            await _ereply(event, f"Usage: {PREFIX}2fa YOUR_PASSWORD")
-            return
-        st = pending_logins.get(sender_id)
-        if not st:
-            await _ereply(event, "❌ no login in progress.")
-            return
-        result = await _login_password(sender_id, " ".join(args))
-        await _ereply(event, result, parse_mode="html")
-        return
-
-    if not _is_authorized(sender_id):
-        return
-
-    if cmd == "accounts":
-        if not accounts:
-            await _ereply(event, f"📭 no accounts. Use {PREFIX}login <name>")
-            return
-        lines = [f"**Accounts** ({len(accounts)})"]
-        for name, acc in accounts.items():
-            status = "🟢" if acc.started else "🔴"
-            uid = acc.me.id if acc.me else "?"
-            nrel = sum(len(t) for t in acc.relay_targets.values())
-            mute = "🔇" if acc.is_muted else "🔊"
-            lines.append(f"{status} `{name}` → id `{uid}` {mute} relays={nrel}")
-        await _ereply(event, "\n".join(lines))
-        return
-
-    if cmd == "logout":
-        if not args:
-            await _ereply(event, f"Usage: {PREFIX}logout <name>")
-            return
-        name = args[0].strip().lower()
-        acc = accounts.pop(name, None)
-        if not acc:
-            await _ereply(event, f"❌ no account named {name}")
-            return
-        try:
-            await acc.relay_off_all()
-        except Exception:
-            pass
-        try:
-            await acc.stop()
-        except Exception:
-            pass
-        data = _session_load()
-        data.pop(name, None)
-        _session_save(data)
-        await _ereply(event, f"✅ logged out {name}")
-        return
-
-    if cmd == "join":
-        if len(args) < 2:
-            await _ereply(event, f"Usage: {PREFIX}join <account> <invite_link_or_username>")
-            return
-        name, link = args[0], args[1]
-        acc = _account_by_name(name)
-        if not acc or not acc.started:
-            await _ereply(event, f"❌ account `{name}` not available")
-            return
-        try:
-            chat = await acc.user.join_chat(link)
-            try:
-                await acc.user.get_entity(chat.id)
-            except Exception:
-                pass
-            await _ereply(event, f"✅ `{name}` joined: {getattr(chat, 'title', chat.id)} (`{chat.id}`)")
-        except Exception as e:
-            err = str(e)
-            if "USER_ALREADY_PARTICIPANT" in err.upper():
-                await _ereply(event, f"ℹ️ `{name}` already a participant")
-            elif "INVITE_REQUEST_SENT" in err.upper():
-                await _ereply(event, "📩 join request sent")
-            else:
-                await _ereply(event, f"❌ join failed: {type(e).__name__}: {e}")
-        return
-
-    if cmd == "resolve":
-        if len(args) < 2:
-            await _ereply(event, f"Usage: {PREFIX}resolve <account> <chat_id>")
-            return
-        name, cid_s = args[0], args[1]
-        acc = _account_by_name(name)
-        if not acc or not acc.started:
-            await _ereply(event, f"❌ account `{name}` not available")
-            return
-        try:
-            cid = int(cid_s)
-        except ValueError:
-            await _ereply(event, "❌ chat_id must be numeric")
-            return
-        ok, err = await acc._resolve_entity(cid)
-        await _ereply(event, f"✅ `{name}` resolved `{cid}`" if ok else f"❌ resolve failed: {err}")
-        return
-
-    if cmd == "relay":
-        if len(args) < 2:
-            await _ereply(event, f"Usage: {PREFIX}relay <account> <target1> [target2 ...]")
-            return
-        name = args[0]
-        acc = _account_by_name(name)
-        if not acc or not acc.started:
-            await _ereply(event, f"❌ account `{name}` not available")
-            return
-        try:
-            targets = [int(x) for x in args[1:]]
-        except ValueError:
-            await _ereply(event, "❌ targets must be numeric chat ids")
-            return
-        result = await acc.relay_on(event.chat_id, None, targets=targets)
-        await _ereply(event, result, parse_mode="html")
-        return
-
-    if cmd in {"leave", "stop"}:
-        any_left = False
-        results = []
-        for name, acc in accounts.items():
-            if event.chat_id in acc.relay_targets:
-                r = await acc.relay_off(event.chat_id)
-                results.append(f"{name}: {r}")
-                any_left = True
-        await _ereply(event, "\n".join(results) if any_left else "ℹ️ no relay on this source")
-        return
-
-    if cmd == "leaveall":
-        if not accounts:
-            await _ereply(event, "ℹ️ no accounts")
-            return
-        results = [f"{name}: {await acc.relay_off_all()}" for name, acc in accounts.items()]
-        await _ereply(event, "\n".join(results))
-        return
-
-    if cmd == "status":
-        lines = ["🔥 **TOXIC RELAY**", "", f"Accounts: {len(accounts)}"]
-        for name, acc in accounts.items():
-            st = "🟢" if acc.started else "🔴"
-            nrel = sum(len(t) for t in acc.relay_targets.values())
-            lines.append(f"{st} `{name}` relays={nrel} {'🔇' if acc.is_muted else '🔊'}")
-        lines.append(f"Output mode: {fx.get('output_mode', 'normal')}")
-        lines.append(f"UltraLoud: {fx.get('ultra_loud', True)}")
-        lines.append(f"MaxLoud: {fx.get('max_loud', True)}")
-        lines.append(f"LowLatency: {fx.get('low_latency', True)}")
-        lines.append(f"SUDO users: {len(sudo_users)}")
-        await _ereply(event, "\n".join(lines))
-        return
-
-    if cmd in {"start", "panel", "admin", "help"}:
-        await _ereply(event, menu(), parse_mode="html")
-        return
-
-    if cmd in {"fx", "panel"}:
-        await _ereply(event, _fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
-        return
-
-    if cmd in {"screen", "screenshare"}:
-        if not accounts:
-            await _ereply(event, f"📭 no accounts. Use {PREFIX}login <name>")
-            return
-        acc = _account_by_name(args[0]) if args else next(iter(accounts.values()))
-        if not acc or not acc.started:
-            await _ereply(event, "❌ account not available")
-            return
-        try:
-            ok, err = await screenshare_start(event.chat_id, acc)
-        except Exception as e:
-            ok, err = False, f"{type(e).__name__}: {e}"
-        await _ereply(event, ("🖥️ <b>SCREEN SHARE ON</b>" if ok else f"❌ screen share failed: {err}"), parse_mode="html")
-        return
-
-    if cmd in {"screenoff", "stopscreen"}:
-        try:
-            ok, err = await screenshare_stop(event.chat_id)
-        except Exception as e:
-            ok, err = False, f"{type(e).__name__}: {e}"
-        await _ereply(event, ("🛑 <b>SCREEN SHARE OFF</b>" if ok else "ℹ️ screen share not running"), parse_mode="html")
-        return
-
-    if cmd in {"volume", "gain", "loudness", "bass", "treble"}:
-        if not args:
-            await _ereply(event, f"Usage: {PREFIX}{cmd} <value>")
-            return
-        try:
-            value = float(args[0])
-        except ValueError:
-            await _ereply(event, "❌ must be a number")
-            return
-        lo, hi, _ = LIMITS[cmd]
-        value = max(lo, min(hi, value))
-        fx[cmd] = value
-        await _ereply(event, f"✅ {cmd.upper()} = {fx[cmd]:g} (max {LIMITS[cmd][1]:g})")
-        return
-
-    if cmd == "voiceboost":
-        if args and args[0].lower() in {"on", "off"}:
-            fx["voiceboost"] = args[0].lower()
-            await _ereply(event, f"✅ VOICEBOOST {fx['voiceboost']}")
-        else:
-            await _ereply(event, f"Usage: {PREFIX}voiceboost on/off")
-        return
-
-    if cmd == "voice":
-        if not args:
-            presets = ", ".join(VOICE_PRESETS.keys())
-            await _ereply(event, 
-                f"🎭 <b>Voice Presets</b>\n\nCurrent: <b>{fx.get('voice_preset', 'off')}</b>\n"
-                f"Presets: {presets}, off",
-                parse_mode="html",
-            )
-            return
-        pname = args[0].lower()
-        if pname == "off":
-            fx["voice_preset"] = "off"
-            fx["pitch_semitones"] = 0.0
-            await _ereply(event, "✅ voice preset = off")
-            return
-        if pname not in VOICE_PRESETS:
-            await _ereply(event, f"❌ unknown preset. Available: {', '.join(VOICE_PRESETS.keys())}")
-            return
-        p = VOICE_PRESETS[pname]
-        fx["voice_preset"] = pname
-        fx["pitch_semitones"] = float(p.get("pitch", 0))
-        fx["bass"] = float(p.get("bass", fx["bass"]))
-        fx["treble"] = float(p.get("treble", fx["treble"]))
-        if p.get("ringmod"):
-            fx["glitch"] = "ringmod"
-            fx["glitch_intensity"] = 15000
-        if p.get("echo"):
-            fx["echo"] = "on"
-            fx["echo_delay"] = 8000
-            fx["echo_decay"] = 0.4
-        await _ereply(event, f"🎭 Voice preset = <b>{pname}</b>", parse_mode="html")
-        return
-
-    if cmd == "pitch":
-        if not args:
-            await _ereply(event, f"Usage: {PREFIX}pitch <-12..12>")
-            return
-        try:
-            v = float(args[0])
-        except ValueError:
-            await _ereply(event, "❌ numeric")
-            return
-        v = max(-12.0, min(12.0, v))
-        fx["pitch_semitones"] = round(v, 2)
-        await _ereply(event, f"✅ pitch = {fx['pitch_semitones']:+g} semitones")
-        return
-
-    if cmd == "tgain":
-        if len(args) < 3:
-            await _ereply(event, f"Usage: {PREFIX}tgain <account> <target> <0.0-3.0>")
-            return
-        name, target_s, g_s = args[0], args[1], args[2]
-        acc = _account_by_name(name)
-        if not acc or not acc.started:
-            await _ereply(event, f"❌ account `{name}` not available")
-            return
-        try:
-            target = int(target_s)
-            gain = float(g_s)
-        except ValueError:
-            await _ereply(event, "❌ target numeric, gain float")
-            return
-        ok = acc.set_target_gain(event.chat_id, target, gain)
-        if ok:
-            await _ereply(event, f"✅ {name} → target `{target}` gain = **{gain:.2f}**")
-        else:
-            await _ereply(event, f"❌ target `{target}` not in relay for this source")
-        return
-
-    if cmd == "echo":
-        if not args:
-            await _ereply(event, 
-                f"🌀 <b>Echo</b>\nState: <b>{fx['echo']}</b>\n"
-                f"Delay: <b>{fx['echo_delay']} ms</b>\nDecay: <b>{fx['echo_decay']:.2f}</b>",
-                parse_mode="html",
-            )
-            return
-        action = args[0].lower()
-        if action == "on":
-            fx["echo"] = "on"
-            await _ereply(event, "✅ echo ON")
-        elif action == "off":
-            fx["echo"] = "off"
-            await _ereply(event, "✅ echo OFF")
-        elif action == "delay" and len(args) >= 2:
-            try:
-                v = max(50, min(50000, int(float(args[1]))))
-                fx["echo_delay"] = v
-                await _ereply(event, f"✅ echo delay = {v} ms")
-            except ValueError:
-                await _ereply(event, "❌ delay numeric")
-        elif action == "decay" and len(args) >= 2:
-            try:
-                v = max(0.0, min(5.0, float(args[1])))
-                fx["echo_decay"] = round(v, 2)
-                await _ereply(event, f"✅ echo decay = {fx['echo_decay']}")
-            except ValueError:
-                await _ereply(event, "❌ decay numeric")
-        else:
-            await _ereply(event, f"Usage: {PREFIX}echo on|off|delay <ms>|decay <v>")
-        return
-
-    if cmd == "reverb":
-        if not args:
-            await _ereply(event, 
-                f"🏛️ <b>Reverb</b>\nState: <b>{fx['reverb']}</b>\n"
-                f"Room: <b>{fx['reverb_room']}/50000</b>\nDamp: <b>{fx['reverb_damp']:.2f}</b>",
-                parse_mode="html",
-            )
-            return
-        action = args[0].lower()
-        if action == "on":
-            fx["reverb"] = "on"
-            await _ereply(event, "✅ reverb ON")
-        elif action == "off":
-            fx["reverb"] = "off"
-            await _ereply(event, "✅ reverb OFF")
-        elif action == "room" and len(args) >= 2:
-            try:
-                v = max(0, min(50000, int(float(args[1]))))
-                fx["reverb_room"] = v
-                await _ereply(event, f"✅ reverb room = {v}/50000")
-            except ValueError:
-                await _ereply(event, "❌ room 0-50000")
-        elif action == "damp" and len(args) >= 2:
-            try:
-                v = max(0.0, min(5.0, float(args[1])))
-                fx["reverb_damp"] = round(v, 2)
-                await _ereply(event, f"✅ reverb damp = {fx['reverb_damp']}")
-            except ValueError:
-                await _ereply(event, "❌ damp numeric")
-        else:
-            await _ereply(event, f"Usage: {PREFIX}reverb on|off|room <0-50000>|damp <0-5>")
-        return
-
-    if cmd == "glitch":
-        if not args:
-            await _ereply(event, 
-                f"⚡ <b>Glitch Mode</b>\nState: <b>{fx.get('glitch', 'off')}</b>\n"
-                f"Intensity: <b>{fx.get('glitch_intensity', 0)}/50000</b>\n"
-                f"Rate: <b>{fx.get('glitch_rate', 0)}/50000</b>",
-                parse_mode="html",
-            )
-            return
-        action = args[0].lower()
-        modes = {"off", "stutter", "bitcrush", "pitch", "ringmod", "distort", "random"}
-        if action in modes:
-            fx["glitch"] = action
-            await _ereply(event, f"✅ glitch = {action}")
-        elif action == "intensity" and len(args) >= 2:
-            try:
-                v = max(0, min(50000, int(float(args[1]))))
-                fx["glitch_intensity"] = v
-                await _ereply(event, f"✅ glitch intensity = {v}/50000")
-            except ValueError:
-                await _ereply(event, "❌ intensity 0-50000")
-        elif action == "rate" and len(args) >= 2:
-            try:
-                v = max(0, min(50000, int(float(args[1]))))
-                fx["glitch_rate"] = v
-                await _ereply(event, f"✅ glitch rate = {v}/50000")
-            except ValueError:
-                await _ereply(event, "❌ rate 0-50000")
-        else:
-            await _ereply(event, f"Usage: {PREFIX}glitch off|stutter|bitcrush|pitch|ringmod|distort|random|intensity <0-50000>|rate <0-50000>")
-        return
-
-    if cmd == "shadow":
-        if len(args) < 2:
-            await _ereply(event, f"Usage: {PREFIX}shadow <account> <target>")
-            return
-        name, target_s = args[0], args[1]
-        acc = _account_by_name(name)
-        if not acc or not acc.started:
-            await _ereply(event, f"❌ account `{name}` not available")
-            return
-        try:
-            target = int(target_s)
-        except ValueError:
-            await _ereply(event, "❌ target numeric")
-            return
-        result = await acc.shadow_join(target)
-        await _ereply(event, result)
-        return
-
-    if cmd == "mute":
-        if args:
-            acc = _account_by_name(args[0])
-            if acc:
-                acc.is_muted = True
-                await _ereply(event, f"🔇 {args[0]} muted (audio continues)")
-                return
-        for a in accounts.values():
-            a.is_muted = True
-        await _ereply(event, f"🔇 all muted ({len(accounts)}) — audio continues")
-        return
-
-    if cmd == "unmute":
-        if args:
-            acc = _account_by_name(args[0])
-            if acc:
-                acc.is_muted = False
-                await _ereply(event, f"🔊 {args[0]} unmuted")
-                return
-        for a in accounts.values():
-            a.is_muted = False
-        await _ereply(event, f"🔊 all unmuted ({len(accounts)})")
-        return
-
-    if cmd in {"sudoadd", "sudodel", "sudolist"}:
-        if sender_id != OWNER_ID:
-            await _ereply(event, "❌ owner only")
-            return
-        if cmd == "sudolist":
-            users = "\n".join(f"• <code>{u}</code>" for u in sorted(sudo_users))
-            await _ereply(event, "👑 <b>SUDO</b>\n\n" + (users or "none"), parse_mode="html")
-            return
-        if not args or not args[0].lstrip("-").isdigit():
-            await _ereply(event, f"Usage: {PREFIX}{cmd} <user_id>")
-            return
-        uid = int(args[0])
-        if uid == OWNER_ID:
-            await _ereply(event, "owner already has access")
-            return
-        if cmd == "sudoadd":
-            sudo_users.add(uid)
-            _sudo_save()
-            await _ereply(event, f"✅ sudo added: `{uid}`")
-        else:
-            sudo_users.discard(uid)
-            _sudo_save()
-            await _ereply(event, f"✅ sudo removed: `{uid}`")
-        return
-
-    if cmd in {"db", "dbstatus", "status"}:
-        ok = _mongo_ok()
-        backend = "MongoDB" if ok else ("file (JSON)" if not MONGO_URL else "file (Mongo unreachable)")
-        lines = [
-            "🗄️ <b>STORAGE</b>",
-            f"Backend: <b>{backend}</b>",
-            f"Mongo URL: <code>{'set' if MONGO_URL else 'not set'}</code>",
-            f"DB name: <code>{MONGO_DB_NAME}</code>",
-            f"Accounts in memory: <b>{len(accounts)}</b>",
-            f"Sessions file: <code>{SESSIONS_FILE}</code>",
-            f"Limit bypass: <b>{'ON' if LIMIT_BYPASS else 'OFF'}</b>",
-            f"Volume max: <b>{FX_HARD_CAP:g}</b> · Gain max: <b>±{GAIN_MAX/GAIN_DB_SCALE:g} dB</b>",
-        ]
-        await _ereply(event, "\n".join(lines), parse_mode="html")
-        return
-
-    await _ereply(event, menu(), parse_mode="html")
+    # --- slash commands are DISABLED: everything works from UI buttons only ---
+    return
 
 
 def menu():
-    return (
-        "╔══════════════════════════════════╗\n"
-        "║   🎙️ TOXIC RELAY • MAX LOUD      ║\n"
-        "╚══════════════════════════════════╝\n\n"
-        "🎵 <b>MODES</b>\n"
-        f"{PREFIX}music — song max loud\n"
-        f"{PREFIX}fight — voice fight max loud\n"
-        f"{PREFIX}hot — extreme loud\n"
-        f"{PREFIX}clear — loud + clear voice\n"
-        f"{PREFIX}cleanloud — max loud preset\n\n"
-        "🔊 <b>LOUDNESS</b>\n"
-        f"{PREFIX}maxloud — toggle max loud\n"
-        f"{PREFIX}ultraloud — toggle ultra boost\n"
-        f"{PREFIX}lowlatency — toggle zero delay\n\n"
-        "🎧 <b>OUTPUT MODE</b>\n"
-        f"{PREFIX}mode normal|earbuds|earphone\n\n"
-        "⚔️ <b>RAID</b>\n"
-        f"{PREFIX}raid &lt;account&gt; &lt;target1&gt; &lt;target2&gt; ...\n\n"
-        "🎭 <b>LIVE BYPASS</b>\n"
-        f"{PREFIX}livebypass &lt;shadow_account&gt; &lt;target&gt;\n"
-        f"{PREFIX}setmuteaudio (reply to voice)\n\n"
-        "🎭 <b>VOICE PRESETS</b>\n"
-        f"{PREFIX}voice robot|deep|chipmunk|demon|echo_king|off\n"
-        f"{PREFIX}pitch &lt;-12..12&gt;\n\n"
-        "🔊 <b>PER-TARGET GAIN</b>\n"
-        f"{PREFIX}tgain &lt;account&gt; &lt;target&gt; &lt;0.0-3.0&gt;\n\n"
-        "🔐 <b>ACCOUNT LOGIN</b>\n"
-        f"{PREFIX}login &lt;name&gt;\n"
-        f"{PREFIX}phone +91XXXXXXXXXX\n"
-        f"{PREFIX}otp 12345\n"
-        f"{PREFIX}2fa YOUR_PASSWORD\n"
-        f"{PREFIX}accounts / {PREFIX}logout &lt;name&gt;\n\n"
-        "🛠️ <b>CHAT SETUP</b>\n"
-        f"{PREFIX}join &lt;account&gt; &lt;link&gt;\n"
-        f"{PREFIX}resolve &lt;account&gt; &lt;chat_id&gt;\n\n"
-        "🎤 <b>RELAY</b>\n"
-        f"{PREFIX}relay &lt;account&gt; &lt;target1&gt; [target2 ...]\n"
-        f"{PREFIX}leave / {PREFIX}leaveall\n"
-        f"{PREFIX}status\n"
-        f"{PREFIX}mute [account] / {PREFIX}unmute [account]\n\n"
-        "🎛️ <b>FX PANEL</b>\n"
-        f"{PREFIX}fx  or  {PREFIX}panel\n\n"
-        "🖥️ <b>SCREEN SHARE</b>\n"
-        f"{PREFIX}screen [account]\n"
-        f"{PREFIX}screenoff\n\n"
-        "📱 <b>BOTTOM KEYBOARD</b>\n"
-        "Neeche wale buttons DM aur group dono me kaam karte hain.\n\n"
-        "👑 <b>SUDO</b>\n"
-        f"{PREFIX}sudoadd / {PREFIX}sudodel / {PREFIX}sudolist\n\n"
-        "🗄️ <b>STORAGE / LIMIT</b>\n"
-        f"{PREFIX}db — MongoDB status + limit bypass info\n"
-    )
+    return _ui_main_text()
 
 
 # ============================================================
@@ -3957,6 +3835,7 @@ async def _load_accounts_bg():
         try:
             print(f"▶️ loading account {name} ...", flush=True)
             acc = Account(name, session_str)
+            _apply_bypass_settings(acc)
             await asyncio.wait_for(acc.start(), timeout=120)
             if not acc.handler_registered:
                 acc.call.on_update(
@@ -3978,7 +3857,7 @@ async def _load_accounts_bg():
 async def main():
     global bot, watchdog_task
 
-    print("🚀 Starting TOXIC RELAY bot...", flush=True)
+    print("🚀 Starting TOXIC RELAY bot v2.0 (VOICE PRO)...", flush=True)
 
     try:
         mongo_ok = await asyncio.to_thread(_mongo_ok)
@@ -3987,8 +3866,7 @@ async def main():
         print(f"⚠️ mongo check failed: {type(e).__name__}: {e}", flush=True)
     print(
         f"🗄️ storage: {'MongoDB ' + MONGO_DB_NAME if mongo_ok else 'local JSON file'}"
-        f" · limit_bypass={'ON' if LIMIT_BYPASS else 'OFF'}"
-        f" · vol_max={FX_HARD_CAP:g}",
+        f" · dsp={'full' if SCIPY_OK else 'basic'}",
         flush=True,
     )
 
@@ -3999,6 +3877,14 @@ async def main():
         await asyncio.to_thread(_sudo_load)
     except Exception as e:
         print(f"⚠️ sudo load failed: {type(e).__name__}: {e}", flush=True)
+
+    try:
+        _load_voice()
+        _load_bypass()
+        print(f"🎚 voice engine: preset={voice_preset} mode={voice_mode} · "
+              f"bypass accounts={len(bypass_settings)}", flush=True)
+    except Exception as e:
+        print(f"⚠️ settings load failed: {type(e).__name__}: {e}", flush=True)
 
     # quick network diagnostic (so the log shows whether Telegram is reachable)
     try:
@@ -4038,22 +3924,11 @@ async def main():
 
     try:
         from telethon.tl.functions.bots import SetBotCommandsRequest
-        from telethon.tl.types import BotCommand, BotCommandScopeDefault
-        _cmds = [
-            ("start", "Open menu + bottom keyboard"),
-            ("fx", "FX control panel"),
-            ("relay", "VC join: /relay <account> <target_id>"),
-            ("leave", "VC leave this chat"),
-            ("screen", "Screen share: /screen [account]"),
-            ("screenoff", "Stop screen share"),
-            ("status", "Bot status"),
-            ("accounts", "Account list"),
-            ("login", "Login account: /login <name>"),
-            ("cancel", "Cancel current step"),
-        ]
+        from telethon.tl.types import BotCommandScopeDefault
+        # slash command list is intentionally EMPTY — sab kuch UI buttons se hota hai
         await asyncio.wait_for(bot(SetBotCommandsRequest(
             scope=BotCommandScopeDefault(), lang_code="",
-            commands=[BotCommand(c, fstr(d)) for c, d in _cmds],
+            commands=[],
         )), timeout=20)
     except Exception as e:
         print(f"⚠️ set commands failed: {type(e).__name__}: {e}", flush=True)
@@ -4088,8 +3963,8 @@ async def main():
                 me = await bot.get_me()
                 if me.id in list(event.user_ids or []):
                     await bot.send_message(
-                        event.chat_id, fancy_html(menu()),
-                        parse_mode="html", buttons=_main_keyboard()
+                        event.chat_id, fancy_html(_ui_main_text()),
+                        parse_mode="html", buttons=_ui_main_kb()
                     )
             except Exception as e:
                 print(f"❌ _on_chat_action err: {type(e).__name__}: {e}", flush=True)

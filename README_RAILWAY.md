@@ -49,9 +49,9 @@
    `🗄️ storage: MongoDB toxic_relay · limit_bypass=ON`
    `🩺 health server listening on :8080`
    `🟢 Bot ready! Accounts: N`
-6. Login userbot accounts once via bot: `/login <name>` → `/phone +91...` → `/otp 12345` → `/2fa <pass>`.
+6. Login userbot accounts from the bot UI: send `/start` → **👤 ACCOUNTS** → **➕ ADD ACCOUNT** → send name → phone (with country code) → the code Telegram sends → 2FA password if the account has one.
    Session string goes straight into MongoDB, so it survives redeploys.
-7. Use: `/relay <account> <target>` then `/fx` panel / `/fight` / `/hot` / `/volume 400000`.
+7. Use: **🎙️ VC JOIN** → pick account → send target chat id. Everything else is on the button menu (**🎛️ FX PANEL**, modes, mute, screen share, status).
 
 
 ## UI update (v1.3) — bottom keyboard + fancy font
@@ -112,3 +112,82 @@ Fixes:
   with code 1 so Railway restarts the container.
 - Startup now logs every step: mongo, health server, DNS check, bot attempt, connected, ready.
 - Fixed `_ereply()` recursive call (was calling itself -> RecursionError on every reply).
+
+
+## UI update (v1.5) — slash commands removed, everything is buttons
+
+- **All slash commands are disabled.** `/login`, `/phone`, `/otp`, `/2fa`, `/relay`, `/fx`, `/accounts`, `/logout`, `/mute`, … do nothing now.
+  Only `/start` still works (Telegram's Start button sends it) and it opens the button menu.
+- The `/` command list is cleared (`SetBotCommandsRequest(commands=[])`), so the bot's "/" menu appears empty.
+- Inline button main menu (sent by `🚀 HELP / MENU` on the bottom keyboard, or `/start`):
+  - 🎙️ VC JOIN · 🔴 VC LEAVE
+  - 🖥️ SCREEN SHARE · 🌓 SCREEN OFF
+  - 🎵 MUSIC · ⚔️ FIGHT · 🔥 HOT · ✨ CLEAR
+  - 🔇 MUTE · 🔊 UNMUTE
+  - 👤 ACCOUNTS · 🎛️ FX PANEL
+  - 📊 STATUS · 🔄 REFRESH
+- **ACCOUNTS** page: one button per account (🟢/🔴 name). Tap an account → its own controls
+  (VC JOIN / SCREEN SHARE / TOGGLE MUTE / LOGOUT). **➕ ADD ACCOUNT** starts the login wizard:
+  - Step 1/4 — send the account name
+  - Step 2/4 — send the phone number with country code (`+91…`)
+  - Step 3/4 — send the login code
+  - Step 4/4 — 2FA password (only if that account has 2FA on)
+  Every step has a ❌ CANCEL button; nothing is typed as a command, just plain text when the bot asks.
+- The persistent bottom reply keyboard is unchanged and still works (it opens the same inline menus).
+- Sessions/sudo storage, audio FX, screen share and relay logic are untouched from v1.4.
+
+
+## v2.0 (2026-12-31) — MERGED BOT: TOXIC RELAY — VOICE PRO
+
+Do bot ek ho gaye: ye bot (buttons / bottom keyboard / MongoDB sessions / screen share /
+startup guard) + Audio Forwarder v9 PRO (voice engine + mute bypass).
+
+### 1) Voice engine (naya, v9 PRO se)
+- Purana FX chain hata diya, uski jagah clean voice pipeline:
+  `mix -> EQ/clarity -> denoise -> auto-loudness -> compressor -> volume -> drive ->
+   echo -> reverb -> width -> limiter`
+- Default already MAX loud (Loudness 1000%, Auto-Loud 5, Compressor 5, Limiter ON) —
+  chhoti/quiet awaaz bhi upar uthti hai aur pause ke baad dabti nahi.
+- **🎚 VOICE ENGINE** button (main menu me):
+  - 3 pages: `🎙 Voice` (Loudness, Auto Loudness, Clarity, Denoise, Compressor) ·
+    `🎼 Tone` (Bass, Treble, Stereo width) · `🌀 Effects` (Echo, Echo delay, Reverb, Overdrive)
+  - har setting ke aage `➖` / `➕` buttons (change turant sab accounts pe live)
+  - `🛡 Limiter: ON/OFF`
+  - `🎯 Presets`: Clear Voice · Loud · Extreme · MAX VOICE · Bass Boost · Echo Hall · Flat
+- Bottom keyboard ke mode buttons ab inhi presets ko lagate hain:
+  `MUSIC MODE -> Bass Boost` · `FIGHT MODE -> Extreme` · `HOT MODE -> MAX VOICE` ·
+  `CLEAR LOUD -> Clear Voice`
+- Settings MongoDB `state` collection me `voice_settings` ke naam se save hoti hain.
+
+### 2) 🛡 MUTE BYPASS (per account, v9 PRO se)
+Account par tap karo -> **🛡 MUTE BYPASS** (ya main menu ka 🛡 MUTE BYPASS button):
+- **🔀 Speaker track** — audio SPEAKER (screen-share) track se jata hai, group ka mic-mute
+  is par lagta hi nahi. (Library me speaker track na ho to apne aap microphone pe fallback.)
+- **🛡 Auto-Unmute** — group jab mute kare (Telegram ke group-call updates se turant pata
+  chalta hai) aur account ke paas *Manage Video Chats* right ho, to khud ko wapas unmute.
+- **🔁 Relay via** — audio kisi doosre account (helper) se nikalti hai. Helper ko target
+  group me member hona chahiye. Toggle dabate hi helper target calls me join ho jata hai.
+- **🕵️ Account hide** — target group me account ko **anonymous admin** bana deta hai
+  (naam ki jagah group dikhta hai). "Apply hide now" sab targets pe lagata hai.
+- Screen par live status: group-muted?, hide ON/OFF, speaker ON/OFF, auto-unmute hits,
+  relay helper, bypass se bheje gaye frames.
+- Settings `bypass_settings` ke naam se save hoti hain, restart pe wapas lag jati hain.
+
+### 3) Saaf-suthra code + samajhne layak UI
+- 700+ line ka dead slash-command code hata diya (bot pehle se button-only tha).
+- `LIMIT_BYPASS`, `FX_HARD_CAP`, `GAIN_MAX`, purane FX sliders / glitch / ringmod /
+  mute_audio wala purana `process_pcm` — sab hata diya. Ek hi audio engine hai.
+- **🔇 MUTE** ab kuch karta hai: audio pause ho jati hai, **🔊 UNMUTE** se wapas chalu.
+- Bottom keyboard: `🎛️ CONTROL PANEL` -> `🎚️ VOICE ENGINE` (wahi voice panel kholta hai).
+
+### Changed files
+- `newulimate.py` — merged bot (v2.0)
+- `requirements.txt` — added `scipy>=1.11.0` (EQ/clarity filters)
+- `README_RAILWAY.md`, `STATUS.md` — updated
+
+### Tested
+- Local mock harness (58 checks): all menu/voice buttons, presets, per-setting +/- limits,
+  PCM pipeline (loud + silence), frame sending on MICROPHONE vs SPEAKER device, pause on
+  mute, helper relay routing, unmute, anonymous-admin request, mute-watch raw update,
+  bottom keyboard navigation.
+- Real Telegram run still happens on Railway after redeploy.
