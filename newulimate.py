@@ -95,6 +95,357 @@ Path(SS_DIR).mkdir(parents=True, exist_ok=True)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 ss_log = logging.getLogger("ss")
 
+# ============================================================
+# PRETTY FONT + BOTTOM KEYBOARD UI  (v1.3)
+# Fancy style: UPPERCASE -> bold math, lowercase -> small caps
+# (same style as:  𝐍 x ᴄ ፝֟፝֟ 𝐀 ᴅ ɪ )
+# ============================================================
+_FANCY_UP = {chr(c): chr(0x1D400 + (c - 65)) for c in range(65, 91)}
+_FANCY_LOW = {
+    "a": "\u1d00", "b": "\u0299", "c": "\u1d04", "d": "\u1d05", "e": "\u1d07",
+    "f": "\ua730", "g": "\u0262", "h": "\u029c", "i": "\u026a", "j": "\u1d0a",
+    "k": "\u1d0b", "l": "\u029f", "m": "\u1d0d", "n": "\u0274", "o": "\u1d0f",
+    "p": "\u1d18", "q": "q", "r": "\u0280", "s": "\ua731", "t": "\u1d1b",
+    "u": "\u1d1c", "v": "\u1d20", "w": "\u1d21", "x": "x", "y": "\u028f",
+    "z": "\u1d22",
+}
+_FANCY_DIG = {str(d): chr(0x1D7CE + d) for d in range(10)}
+_FANCY_MAP = {**_FANCY_UP, **_FANCY_LOW, **_FANCY_DIG}
+_REV_FANCY = {v: k for k, v in _FANCY_MAP.items() if v != k}
+for _i in range(26):
+    _REV_FANCY[chr(0x1D41A + _i)] = chr(97 + _i)   # bold lowercase too
+    _REV_FANCY[chr(0x1D434 + _i)] = chr(65 + _i)   # math italic uppercase
+
+
+def fstr(text):
+    """Plain text -> fancy UI font."""
+    if text is None:
+        return ""
+    return "".join(_FANCY_MAP.get(ch, ch) for ch in str(text))
+
+
+def _de_fancy(text):
+    """Fancy UI font -> plain ASCII (so fancy commands / button text still work)."""
+    if not text:
+        return ""
+    return "".join(_REV_FANCY.get(ch, ch) for ch in str(text))
+
+
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+_ENTITY_RE = re.compile(r"&(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);")
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def fancy_html(text):
+    """Fancy font for message text; keeps HTML tags, entities and URLs untouched."""
+    if text is None:
+        return ""
+    s = str(text)
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "<":
+            m = _HTML_TAG_RE.match(s, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        if ch == "&":
+            m = _ENTITY_RE.match(s, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        if ch == "h" and (s.startswith("http://", i) or s.startswith("https://", i)):
+            m = _URL_RE.match(s, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        out.append(_FANCY_MAP.get(ch, ch))
+        i += 1
+    return "".join(out)
+
+
+# ---- bottom reply keyboard (shown in DM and in groups) ----
+NAV_BUTTONS = [
+    [("🚀 HELP / MENU",)],
+    [("🟢 VC JOIN",), ("🔴 VC LEAVE",)],
+    [("🖥️ SCREEN SHARE",), ("🌓 SCREEN OFF",)],
+    [("🎵 MUSIC MODE",), ("⚔️ FIGHT MODE",)],
+    [("🔥 HOT MODE",), ("✨ CLEAR LOUD",)],
+    [("🔇 MUTE",), ("🔊 UNMUTE",)],
+    [("👤 ACCOUNTS",), ("📊 STATUS",)],
+    [("🎛️ CONTROL PANEL",)],
+]
+
+_NAV_MAP = {
+    "help menu": "help", "help": "help", "menu": "help", "start": "help",
+    "vc join": "vjoin", "join": "vjoin",
+    "vc leave": "vleave", "leave": "vleave",
+    "screen share": "screen",
+    "screen off": "screenoff",
+    "music mode": "music", "music": "music",
+    "fight mode": "fight", "fight": "fight",
+    "hot mode": "hot", "hot": "hot",
+    "clear loud": "clear", "clear": "clear",
+    "mute": "mute",
+    "unmute": "unmute",
+    "accounts": "accounts",
+    "status": "status",
+    "control panel": "panel", "panel": "panel", "control": "panel",
+}
+
+nav_pending = {}   # (chat_id, user_id) -> {"acc": name}
+
+
+def _kb_button(label):
+    from telethon.tl import types as _tl
+    txt = fstr(label)
+    try:
+        return _tl.KeyboardButton(txt, _tl.ButtonTypeDefault())
+    except Exception:
+        try:
+            return _tl.KeyboardButton(txt)
+        except Exception:
+            return None
+
+
+def _main_keyboard():
+    from telethon.tl import types as _tl
+    rows = []
+    for row in NAV_BUTTONS:
+        btns = []
+        for (label,) in row:
+            b = _kb_button(label)
+            if b is not None:
+                btns.append(b)
+        if btns:
+            rows.append(_tl.KeyboardButtonRow(btns))
+    try:
+        return _tl.ReplyKeyboardMarkup(
+            rows=rows, resize=True, single_use=False, selective=False, persistent=True
+        )
+    except TypeError:
+        return _tl.ReplyKeyboardMarkup(
+            rows=rows, resize=True, single_use=False, selective=False
+        )
+
+
+async def _ereply(event, text, **kw):
+    """Reply with fancy font + bottom keyboard attached (unless inline buttons are used)."""
+    try:
+        text = fancy_html(text)
+    except Exception:
+        pass
+    if "buttons" not in kw:
+        try:
+            kw["buttons"] = _main_keyboard()
+        except Exception:
+            pass
+    return await _ereply(event, text, **kw)
+
+
+def _nav_key(raw):
+    t = _de_fancy(raw or "").lower()
+    t = re.sub(r"[^a-z0-9]+", " ", t).strip()
+    return _NAV_MAP.get(t)
+
+
+def _apply_preset(kind):
+    base = {
+        "volume": FX_TOP, "gain": 50000.0, "loudness": FX_TOP,
+        "bass": FX_TOP, "treble": FX_TOP,
+        "voiceboost": "on",
+        "echo": "off", "echo_delay": 50000, "echo_decay": 1.0,
+        "reverb": "off", "reverb_room": 50000, "reverb_damp": 1.0,
+        "glitch": "off", "glitch_intensity": 50000, "glitch_rate": 50000,
+        "mode": "normal",
+        "voice_preset": "off", "pitch_semitones": 0.0,
+        "ultra_loud": True, "low_latency": True, "max_loud": True,
+    }
+    if kind == "music":
+        base["mode"] = "music"
+    elif kind == "fight":
+        base["mode"] = "fight"
+    elif kind == "clear":
+        base["max_loud"] = False
+    fx.update(base)
+
+
+async def _nav_vc_join(event):
+    if not accounts:
+        await _ereply(event, f"📭 Koi account login nahi hai.\nPehle: {PREFIX}login <name>")
+        return
+    if len(accounts) == 1:
+        name = next(iter(accounts))
+        acc = accounts[name]
+        if not acc.started:
+            await _ereply(event, f"❌ account `{name}` offline hai")
+            return
+        nav_pending[(event.chat_id, event.sender_id)] = {"acc": name}
+        await _ereply(
+            event,
+            "🎙️ <b>VC JOIN</b>\n\n"
+            f"Account: <code>{name}</code>\n"
+            f"Source chat: <code>{event.chat_id}</code>\n\n"
+            "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)\n"
+            "Cancel: <code>/cancel</code>",
+            parse_mode="html",
+        )
+        return
+    rows = [[Button.inline(fstr(name), f"navjoin:{name}".encode())] for name in accounts]
+    await _ereply(event, "🎙️ <b>VC JOIN</b>\n\nAccount choose karo:", buttons=rows, parse_mode="html")
+
+
+async def nav_handler(event):
+    raw = (event.raw_text or "").strip()
+    if not raw or raw.startswith(PREFIX):
+        return
+    chat_id = event.chat_id
+    key = (chat_id, event.sender_id)
+
+    # pending: user is sending the target chat id for VC JOIN
+    pend = nav_pending.get(key)
+    if pend:
+        txt = _de_fancy(raw)
+        if txt.strip().lower() in ("cancel", "/cancel"):
+            nav_pending.pop(key, None)
+            await _ereply(event, "❌ cancelled")
+            return
+        nums = re.findall(r"-?\d+", txt)
+        if not nums:
+            await _ereply(event, "🎯 Numeric chat ID bhejo (e.g. -1001234567890)\nCancel: /cancel")
+            return
+        nav_pending.pop(key, None)
+        acc = _account_by_name(pend.get("acc", ""))
+        if not acc or not acc.started:
+            await _ereply(event, f"❌ account `{pend.get('acc')}` available nahi hai")
+            return
+        targets = [int(x) for x in nums]
+        result = await acc.relay_on(chat_id, None, targets=targets)
+        await _ereply(event, result, parse_mode="html")
+        return
+
+    act = _nav_key(raw)
+    if not act:
+        return
+    if not _is_authorized(event.sender_id):
+        return
+
+    if act == "help":
+        await _ereply(event, menu(), parse_mode="html")
+        return
+
+    if act == "panel":
+        await _ereply(event, _fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
+        return
+
+    if act == "vjoin":
+        await _nav_vc_join(event)
+        return
+
+    if act == "vleave":
+        results = []
+        any_left = False
+        for name, acc in accounts.items():
+            if chat_id in acc.relay_targets:
+                r = await acc.relay_off(chat_id)
+                results.append(f"{name}: {r}")
+                any_left = True
+        await _ereply(event, "\n".join(results) if any_left else "ℹ️ is chat par koi relay active nahi hai")
+        return
+
+    if act == "screen":
+        if not accounts:
+            await _ereply(event, f"📭 Koi account login nahi hai.\nPehle: {PREFIX}login <name>")
+            return
+        if len(accounts) == 1:
+            name = next(iter(accounts))
+            acc = accounts[name]
+            if not acc.started:
+                await _ereply(event, f"❌ account `{name}` offline hai")
+                return
+            try:
+                ok, err = await screenshare_start(chat_id, acc)
+            except Exception as e:
+                ok, err = False, f"{type(e).__name__}: {e}"
+            await _ereply(
+                event,
+                "🖥️ <b>SCREEN SHARE ON</b>" if ok else f"❌ screen share failed: {err}",
+                parse_mode="html",
+            )
+            return
+        rows = [[Button.inline(fstr(name), f"navss:{name}".encode())] for name in accounts]
+        await _ereply(event, "🖥️ <b>SCREEN SHARE</b>\n\nAccount choose karo:", buttons=rows, parse_mode="html")
+        return
+
+    if act == "screenoff":
+        try:
+            ok, err = await screenshare_stop(chat_id)
+        except Exception as e:
+            ok, err = False, f"{type(e).__name__}: {e}"
+        await _ereply(
+            event,
+            "🛑 <b>SCREEN SHARE OFF</b>" if ok else f"ℹ️ screen share chal raha hi nahi tha ({err})",
+            parse_mode="html",
+        )
+        return
+
+    if act in ("music", "fight", "hot", "clear"):
+        _apply_preset(act)
+        label = {
+            "music": "🎵 <b>MUSIC MODE — MAX LOUD</b>",
+            "fight": "⚔️ <b>FIGHT MODE — MAX LOUD</b>",
+            "hot": "🔥 <b>HOT PRESET — MAX LOUD</b>",
+            "clear": "✨ <b>CLEAR PRESET</b>",
+        }[act]
+        await _ereply(event, label, parse_mode="html")
+        return
+
+    if act == "mute":
+        for a in accounts.values():
+            a.is_muted = True
+        await _ereply(event, f"🔇 all muted ({len(accounts)}) — audio continues")
+        return
+
+    if act == "unmute":
+        for a in accounts.values():
+            a.is_muted = False
+        await _ereply(event, f"🔊 all unmuted ({len(accounts)})")
+        return
+
+    if act == "accounts":
+        if not accounts:
+            await _ereply(event, f"📭 no accounts. Use {PREFIX}login <name>")
+            return
+        lines = [f"**Accounts** ({len(accounts)})"]
+        for name, acc in accounts.items():
+            status = "🟢" if acc.started else "🔴"
+            uid = acc.me.id if acc.me else "?"
+            nrel = sum(len(t) for t in acc.relay_targets.values())
+            mute = "🔇" if acc.is_muted else "🔊"
+            lines.append(f"{status} `{name}` → id `{uid}` {mute} relays={nrel}")
+        await _ereply(event, "\n".join(lines))
+        return
+
+    if act == "status":
+        lines = ["🔥 **TOXIC RELAY**", "", f"Accounts: {len(accounts)}"]
+        for name, acc in accounts.items():
+            st = "🟢" if acc.started else "🔴"
+            nrel = sum(len(t) for t in acc.relay_targets.values())
+            lines.append(f"{st} `{name}` relays={nrel} {'🔇' if acc.is_muted else '🔊'}")
+        lines.append(f"Output mode: {fx.get('output_mode', 'normal')}")
+        lines.append(f"UltraLoud: {fx.get('ultra_loud', True)}")
+        lines.append(f"MaxLoud: {fx.get('max_loud', True)}")
+        lines.append(f"LowLatency: {fx.get('low_latency', True)}")
+        lines.append(f"SUDO users: {len(sudo_users)}")
+        await _ereply(event, "\n".join(lines))
+        return
+
+
 # ---- MongoDB (Railway / cloud friendly storage) ----
 MONGO_URL = (
     os.getenv("MONGO_URL")
@@ -2459,7 +2810,7 @@ async def _login_finish(chat_id, st):
 def _fx_panel_text():
     mode = fx.get("mode", "normal")
     out = fx.get("output_mode", "normal")
-    return (
+    return fancy_html(
         f"🎛️ <b>FX Panel</b> — mode <b>{mode.upper()}</b> · out <b>{out}</b>\n"
         + ("🔥 <b>LIMIT BYPASS ON</b>\n" if LIMIT_BYPASS else "")
         + f"\n"
@@ -2482,29 +2833,29 @@ def _fx_panel_text():
 def _fx_panel():
     st = FX_STEP
     return [
-        [Button.inline(f"🔊 {fx['volume']:g}", b"fx_noop"),
+        [Button.inline(fstr(f"🔊 {fx['volume']:g}"), b"fx_noop"),
          Button.inline("−", f"fx:volume:-{st}".encode()),
          Button.inline("+", f"fx:volume:+{st}".encode())],
-        [Button.inline(f"📈 {fx['gain']/GAIN_DB_SCALE:+g}dB", b"fx_noop"),
+        [Button.inline(fstr(f"📈 {fx['gain']/GAIN_DB_SCALE:+g}dB"), b"fx_noop"),
          Button.inline("−", f"fx:gain:-{st}".encode()),
          Button.inline("+", f"fx:gain:+{st}".encode())],
-        [Button.inline(f"💥 {fx['loudness']:g}", b"fx_noop"),
+        [Button.inline(fstr(f"💥 {fx['loudness']:g}"), b"fx_noop"),
          Button.inline("−", f"fx:loudness:-{st}".encode()),
          Button.inline("+", f"fx:loudness:+{st}".encode())],
-        [Button.inline(f"🎸 {fx['bass']:g}", b"fx_noop"),
+        [Button.inline(fstr(f"🎸 {fx['bass']:g}"), b"fx_noop"),
          Button.inline("−", f"fx:bass:-{st}".encode()),
          Button.inline("+", f"fx:bass:+{st}".encode())],
-        [Button.inline(f"🎵 {fx['treble']:g}", b"fx_noop"),
+        [Button.inline(fstr(f"🎵 {fx['treble']:g}"), b"fx_noop"),
          Button.inline("−", f"fx:treble:-{st}".encode()),
          Button.inline("+", f"fx:treble:+{st}".encode())],
-        [Button.inline(f"🎤 Boost: {fx['voiceboost'].upper()}", b"fxt:voiceboost")],
-        [Button.inline(f"⚡ UltraLoud: {fx.get('ultra_loud', True)}", b"fxt:ultra_loud")],
-        [Button.inline(f"💥 MaxLoud: {fx.get('max_loud', True)}", b"fxt:max_loud")],
-        [Button.inline(f"⚡ LowLatency: {fx.get('low_latency', True)}", b"fxt:low_latency")],
-        [Button.inline(f"🎧 Mode: {fx.get('output_mode', 'normal').upper()}", b"fxt:outmode_cycle")],
-        [Button.inline("🔄 Refresh", b"fx_refresh"),
-         Button.inline("↺ Reset", b"fx_reset"),
-         Button.inline("❌ Close", b"fx_close")],
+        [Button.inline(fstr(f"🎤 Boost: {fx['voiceboost'].upper()}"), b"fxt:voiceboost")],
+        [Button.inline(fstr(f"⚡ UltraLoud: {fx.get('ultra_loud', True)}"), b"fxt:ultra_loud")],
+        [Button.inline(fstr(f"💥 MaxLoud: {fx.get('max_loud', True)}"), b"fxt:max_loud")],
+        [Button.inline(fstr(f"⚡ LowLatency: {fx.get('low_latency', True)}"), b"fxt:low_latency")],
+        [Button.inline(fstr(f"🎧 Mode: {fx.get('output_mode', 'normal').upper()}"), b"fxt:outmode_cycle")],
+        [Button.inline(fstr("🔄 Refresh"), b"fx_refresh"),
+         Button.inline(fstr("↺ Reset"), b"fx_reset"),
+         Button.inline(fstr("❌ Close"), b"fx_close")],
     ]
 
 
@@ -2515,9 +2866,52 @@ OUTMODE_CYCLE = ["normal", "earbuds", "earphone"]
 async def fx_callback(event):
     try:
         if not _is_authorized(event.sender_id):
-            await event.answer("⛔ not authorized", alert=True)
+            await event.answer(fstr("⛔ not authorized"), alert=True)
             return
         raw = event.data.decode() if isinstance(event.data, bytes) else event.data
+
+        if raw.startswith("navjoin:"):
+            name = raw.split(":", 1)[1]
+            acc = _account_by_name(name)
+            if not acc or not acc.started:
+                await event.answer(fstr("account not available"), alert=True)
+                return
+            cid = event.chat_id or (event.message.chat_id if event.message else None)
+            nav_pending[(cid, event.sender_id)] = {"acc": name}
+            try:
+                await event.edit(fancy_html(
+                    "🎙️ <b>VC JOIN</b>\n\n"
+                    f"Account: <code>{name}</code>\n"
+                    f"Source chat: <code>{cid}</code>\n\n"
+                    "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)\n"
+                    "Cancel: <code>/cancel</code>"
+                ), parse_mode="html")
+            except Exception:
+                pass
+            await event.answer(fstr("send target id"))
+            return
+
+        if raw.startswith("navss:"):
+            name = raw.split(":", 1)[1]
+            acc = _account_by_name(name)
+            if not acc or not acc.started:
+                await event.answer(fstr("account not available"), alert=True)
+                return
+            cid = event.chat_id or (event.message.chat_id if event.message else None)
+            try:
+                ok, err = await screenshare_start(cid, acc)
+            except Exception as e:
+                ok, err = False, f"{type(e).__name__}: {e}"
+            try:
+                await event.edit(fancy_html(
+                    "🖥️ <b>SCREEN SHARE</b>\n\n"
+                    f"Account: <code>{name}</code>\n"
+                    + ("✅ Started" if ok else f"❌ Failed: {err}")
+                ), parse_mode="html")
+            except Exception:
+                pass
+            await event.answer(fstr("started" if ok else "failed"))
+            return
 
         if raw == "fx_noop":
             await event.answer()
@@ -2528,7 +2922,7 @@ async def fx_callback(event):
                 await event.edit(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
             except Exception:
                 pass
-            await event.answer("refreshed")
+            await event.answer(fstr("refreshed"))
             return
 
         if raw == "fx_close":
@@ -2536,7 +2930,7 @@ async def fx_callback(event):
                 await event.delete()
             except Exception:
                 pass
-            await event.answer("closed")
+            await event.answer(fstr("closed"))
             return
 
         if raw == "fx_reset":
@@ -2558,7 +2952,7 @@ async def fx_callback(event):
                 await event.edit(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
             except Exception:
                 pass
-            await event.answer("reset to MAX defaults")
+            await event.answer(fstr("reset to MAX defaults"))
             return
 
         if raw.startswith("fxt:"):
@@ -2597,7 +2991,7 @@ async def fx_callback(event):
                 await event.edit(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
             except Exception:
                 pass
-            await event.answer(note)
+            await event.answer(fstr(note))
             return
 
         if raw.startswith("fx:"):
@@ -2613,13 +3007,13 @@ async def fx_callback(event):
                 return
             new = _apply_fx_change(key, delta)
             if new is None:
-                await event.answer("unknown fx")
+                await event.answer(fstr("unknown fx"))
                 return
             try:
                 await event.edit(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
             except Exception:
                 pass
-            await event.answer(f"{key} = {_fmt_val(key, new)}")
+            await event.answer(fstr(f"{key} = {_fmt_val(key, new)}"))
             return
 
         await event.answer()
@@ -2647,7 +3041,7 @@ async def controller(event):
     except Exception as e:
         print(f"❌ controller FATAL: {type(e).__name__}: {e}", flush=True)
         try:
-            await event.reply(f"⚠️ Error: {type(e).__name__}: {e}")
+            await _ereply(event, f"⚠️ Error: {type(e).__name__}: {e}")
         except Exception:
             pass
 
@@ -2655,7 +3049,7 @@ async def controller(event):
 async def _controller_inner(event):
     global OWNER_ID
     sender_id = event.sender_id
-    text = (event.raw_text or "").strip()
+    text = _de_fancy((event.raw_text or "").strip())
 
     now = time.time()
     last = rate_limit.get(sender_id, 0.0)
@@ -2665,7 +3059,7 @@ async def _controller_inner(event):
 
     words = text.split()
     if words and words[0].lower().split("@", 1)[0] in {"/start", "/help"}:
-        await event.reply(menu(), parse_mode="html")
+        await _ereply(event, menu(), parse_mode="html")
         return
 
     if not text.startswith(PREFIX):
@@ -2675,6 +3069,11 @@ async def _controller_inner(event):
         return
     cmd = parts[0].lower().split("@", 1)[0]
     args = parts[1:]
+
+    if cmd == "cancel":
+        nav_pending.pop((event.chat_id, sender_id), None)
+        await _ereply(event, "❌ cancelled")
+        return
     print(f"⌨️  {PREFIX}{cmd} from {sender_id}: {args[:3]}", flush=True)
 
     if not OWNER_ID and cmd in {"login", "phone", "otp", "2fa"}:
@@ -2694,7 +3093,7 @@ async def _controller_inner(event):
             "voice_preset": "off", "pitch_semitones": 0.0,
             "ultra_loud": True, "low_latency": True, "max_loud": True,
         })
-        await event.reply("🎵 <b>MUSIC MODE — MAX LOUD</b>")
+        await _ereply(event, "🎵 <b>MUSIC MODE — MAX LOUD</b>")
         return
 
     if cmd in {"fight", "battle", "war"}:
@@ -2709,7 +3108,7 @@ async def _controller_inner(event):
             "voice_preset": "off", "pitch_semitones": 0.0,
             "ultra_loud": True, "low_latency": True, "max_loud": True,
         })
-        await event.reply("⚔️ <b>FIGHT MODE — MAX LOUD</b>")
+        await _ereply(event, "⚔️ <b>FIGHT MODE — MAX LOUD</b>")
         return
 
     if cmd in {"hot", "loud"}:
@@ -2724,7 +3123,7 @@ async def _controller_inner(event):
             "voice_preset": "off", "pitch_semitones": 0.0,
             "ultra_loud": True, "low_latency": True, "max_loud": True,
         })
-        await event.reply("🔥 <b>HOT PRESET — MAX LOUD</b>")
+        await _ereply(event, "🔥 <b>HOT PRESET — MAX LOUD</b>")
         return
 
     if cmd == "clear":
@@ -2739,7 +3138,7 @@ async def _controller_inner(event):
             "voice_preset": "off", "pitch_semitones": 0.0,
             "ultra_loud": True, "low_latency": True, "max_loud": False,
         })
-        await event.reply("✨ <b>CLEAR PRESET</b>")
+        await _ereply(event, "✨ <b>CLEAR PRESET</b>")
         return
 
     if cmd == "cleanloud":
@@ -2754,7 +3153,7 @@ async def _controller_inner(event):
             "voice_preset": "off", "pitch_semitones": 0.0,
             "ultra_loud": True, "low_latency": True, "max_loud": True,
         })
-        await event.reply(
+        await _ereply(event, 
             "✨ <b>MAX LOUD PRESET</b>\n\n"
             "• Volume MAX + Gain MAX\n"
             "• Ultra boost ON (1.8x)\n"
@@ -2768,7 +3167,7 @@ async def _controller_inner(event):
     if cmd in {"mode", "outmode"}:
         if not args:
             cur = fx.get("output_mode", "normal")
-            await event.reply(
+            await _ereply(event, 
                 f"🎧 <b>Output Mode</b>\n\nCurrent: <b>{cur}</b>\n\n"
                 f"• <code>{PREFIX}mode normal</code> — phone speaker\n"
                 f"• <code>{PREFIX}mode earbuds</code> — bass + clarity\n"
@@ -2778,23 +3177,23 @@ async def _controller_inner(event):
             return
         m = args[0].lower()
         if m not in ("normal", "earbuds", "earphone"):
-            await event.reply("❌ mode must be: normal, earbuds, earphone")
+            await _ereply(event, "❌ mode must be: normal, earbuds, earphone")
             return
         fx["output_mode"] = m
         emoji = {"normal": "📱", "earbuds": "🎧", "earphone": "🎵"}[m]
-        await event.reply(f"{emoji} Output mode = <b>{m}</b>", parse_mode="html")
+        await _ereply(event, f"{emoji} Output mode = <b>{m}</b>", parse_mode="html")
         return
 
     if cmd == "ultraloud":
         fx["ultra_loud"] = not fx.get("ultra_loud", True)
         state = "ON" if fx["ultra_loud"] else "OFF"
-        await event.reply(f"🔊 Ultra Loud = <b>{state}</b>", parse_mode="html")
+        await _ereply(event, f"🔊 Ultra Loud = <b>{state}</b>", parse_mode="html")
         return
 
     if cmd == "maxloud":
         fx["max_loud"] = not fx.get("max_loud", True)
         state = "ON" if fx["max_loud"] else "OFF"
-        await event.reply(
+        await _ereply(event, 
             f"💥 <b>MAX LOUD</b> = <b>{state}</b>\n\n"
             f"• Controlled saturation\n"
             f"• Smooth limiter (no harsh clipping)\n"
@@ -2806,22 +3205,22 @@ async def _controller_inner(event):
     if cmd == "lowlatency":
         fx["low_latency"] = not fx.get("low_latency", True)
         state = "ON" if fx["low_latency"] else "OFF"
-        await event.reply(f"⚡ Low Latency = <b>{state}</b>", parse_mode="html")
+        await _ereply(event, f"⚡ Low Latency = <b>{state}</b>", parse_mode="html")
         return
 
     if cmd == "raid":
         if len(args) < 3:
-            await event.reply(f"Usage: {PREFIX}raid <account> <target1> <target2> ...")
+            await _ereply(event, f"Usage: {PREFIX}raid <account> <target1> <target2> ...")
             return
         name = args[0]
         acc = _account_by_name(name)
         if not acc or not acc.started:
-            await event.reply(f"❌ account `{name}` not available")
+            await _ereply(event, f"❌ account `{name}` not available")
             return
         try:
             targets = [int(x) for x in args[1:]]
         except ValueError:
-            await event.reply("❌ all targets must be numeric chat ids")
+            await _ereply(event, "❌ all targets must be numeric chat ids")
             return
         source = event.chat_id
         fx.update({
@@ -2846,12 +3245,12 @@ async def _controller_inner(event):
                     pass
 
         asyncio.create_task(_raid_stop(acc, source))
-        await event.reply(f"⚔️ <b>RAID MODE ACTIVE</b>\n\n{result}\n\n⏱️ Auto-stop 5 min")
+        await _ereply(event, f"⚔️ <b>RAID MODE ACTIVE</b>\n\n{result}\n\n⏱️ Auto-stop 5 min")
         return
 
     if cmd == "livebypass":
         if len(args) < 2:
-            await event.reply(
+            await _ereply(event, 
                 f"Usage: {PREFIX}livebypass <shadow_account> <target>\n"
                 f"Example: {PREFIX}livebypass shadow -1001234567890"
             )
@@ -2859,19 +3258,19 @@ async def _controller_inner(event):
         shadow_name, target_s = args[0], args[1]
         shadow_acc = _account_by_name(shadow_name)
         if not shadow_acc or not shadow_acc.started:
-            await event.reply(f"❌ shadow account `{shadow_name}` not available")
+            await _ereply(event, f"❌ shadow account `{shadow_name}` not available")
             return
         try:
             target = int(target_s)
         except ValueError:
-            await event.reply("❌ target numeric")
+            await _ereply(event, "❌ target numeric")
             return
         r1 = await shadow_acc.shadow_join(event.chat_id)
         if "❌" in r1:
-            await event.reply(f"Shadow join failed: {r1}")
+            await _ereply(event, f"Shadow join failed: {r1}")
             return
         r2 = await shadow_acc.relay_on(event.chat_id, target)
-        await event.reply(
+        await _ereply(event, 
             f"✅ <b>LIVE BYPASS ACTIVE</b>\n\n"
             f"Shadow: <code>{shadow_name}</code>\n"
             f"Target: <code>{target}</code>\n\n"
@@ -2882,11 +3281,11 @@ async def _controller_inner(event):
 
     if cmd == "setmuteaudio":
         if not event.reply_to_msg_id:
-            await event.reply(f"Reply to an audio/voice file with `{PREFIX}setmuteaudio`")
+            await _ereply(event, f"Reply to an audio/voice file with `{PREFIX}setmuteaudio`")
             return
         reply = await event.get_reply_message()
         if not reply or not reply.media:
-            await event.reply("❌ reply must be audio/voice")
+            await _ereply(event, "❌ reply must be audio/voice")
             return
         path = os.path.join(SS_DIR, "mute_audio.ogg")
         try:
@@ -2897,32 +3296,32 @@ async def _controller_inner(event):
             for acc in accounts.values():
                 acc.mute_audio_pcm = None
                 acc._mute_pos = 0
-            await event.reply(f"✅ mute audio saved\nSize: {size/1024:.1f} KB")
+            await _ereply(event, f"✅ mute audio saved\nSize: {size/1024:.1f} KB")
         except Exception as e:
-            await event.reply(f"❌ download failed: {e}")
+            await _ereply(event, f"❌ download failed: {e}")
         return
 
     if cmd == "login":
         if not _is_authorized(sender_id):
-            await event.reply("⛔ not authorized")
+            await _ereply(event, "⛔ not authorized")
             return
         if len(args) < 1:
-            await event.reply(f"Usage: {PREFIX}login <name>")
+            await _ereply(event, f"Usage: {PREFIX}login <name>")
             return
         raw_name = args[0]
         name = re.sub(r"[^A-Za-z0-9_\-]", "", raw_name.strip()).lower()
         if not name or len(name) < 2 or len(name) > 32:
-            await event.reply("❌ Invalid name. Allowed: A-Z, a-z, 0-9, _, -. Length 2-32.")
+            await _ereply(event, "❌ Invalid name. Allowed: A-Z, a-z, 0-9, _, -. Length 2-32.")
             return
         if name in accounts:
-            await event.reply(f"❌ account `{name}` already exists. Use {PREFIX}logout {name} first.")
+            await _ereply(event, f"❌ account `{name}` already exists. Use {PREFIX}logout {name} first.")
             return
         pending_logins[sender_id] = {
             "name": name, "phone": None,
             "client": TelegramClient(StringSession(), API_ID, API_HASH),
             "stage": "waiting_phone",
         }
-        await event.reply(
+        await _ereply(event, 
             f"🔐 <b>Login start: {name}</b>\n\nBhejo: <code>{PREFIX}phone +91XXXXXXXXXX</code>",
             parse_mode="html",
         )
@@ -2930,10 +3329,10 @@ async def _controller_inner(event):
 
     if cmd == "phone":
         if not args:
-            await event.reply(f"Usage: {PREFIX}phone +91XXXXXXXXXX")
+            await _ereply(event, f"Usage: {PREFIX}phone +91XXXXXXXXXX")
             return
         if sender_id not in pending_logins:
-            await event.reply(f"❌ no login started. First: {PREFIX}login <name>")
+            await _ereply(event, f"❌ no login started. First: {PREFIX}login <name>")
             return
         phone = args[0].strip()
         pending_logins[sender_id]["phone"] = phone
@@ -2946,33 +3345,33 @@ async def _controller_inner(event):
             pending_logins[sender_id]["phone_code_hash"] = sent.phone_code_hash
         except Exception as e:
             pending_logins.pop(sender_id, None)
-            await event.reply(f"❌ send_code_request failed: {type(e).__name__}: {e}")
+            await _ereply(event, f"❌ send_code_request failed: {type(e).__name__}: {e}")
             return
-        await event.reply(f"✅ Phone: `{phone}` — code requested.\nPhir bhejo: `{PREFIX}otp 12345`")
+        await _ereply(event, f"✅ Phone: `{phone}` — code requested.\nPhir bhejo: `{PREFIX}otp 12345`")
         return
 
     if cmd == "otp":
         if not args:
-            await event.reply(f"Usage: {PREFIX}otp 12345")
+            await _ereply(event, f"Usage: {PREFIX}otp 12345")
             return
         st = pending_logins.get(sender_id)
         if not st:
-            await event.reply("❌ no login in progress.")
+            await _ereply(event, "❌ no login in progress.")
             return
         result = await _login_code(sender_id, args[0].strip())
-        await event.reply(result, parse_mode="html")
+        await _ereply(event, result, parse_mode="html")
         return
 
     if cmd == "2fa":
         if not args:
-            await event.reply(f"Usage: {PREFIX}2fa YOUR_PASSWORD")
+            await _ereply(event, f"Usage: {PREFIX}2fa YOUR_PASSWORD")
             return
         st = pending_logins.get(sender_id)
         if not st:
-            await event.reply("❌ no login in progress.")
+            await _ereply(event, "❌ no login in progress.")
             return
         result = await _login_password(sender_id, " ".join(args))
-        await event.reply(result, parse_mode="html")
+        await _ereply(event, result, parse_mode="html")
         return
 
     if not _is_authorized(sender_id):
@@ -2980,7 +3379,7 @@ async def _controller_inner(event):
 
     if cmd == "accounts":
         if not accounts:
-            await event.reply(f"📭 no accounts. Use {PREFIX}login <name>")
+            await _ereply(event, f"📭 no accounts. Use {PREFIX}login <name>")
             return
         lines = [f"**Accounts** ({len(accounts)})"]
         for name, acc in accounts.items():
@@ -2989,17 +3388,17 @@ async def _controller_inner(event):
             nrel = sum(len(t) for t in acc.relay_targets.values())
             mute = "🔇" if acc.is_muted else "🔊"
             lines.append(f"{status} `{name}` → id `{uid}` {mute} relays={nrel}")
-        await event.reply("\n".join(lines))
+        await _ereply(event, "\n".join(lines))
         return
 
     if cmd == "logout":
         if not args:
-            await event.reply(f"Usage: {PREFIX}logout <name>")
+            await _ereply(event, f"Usage: {PREFIX}logout <name>")
             return
         name = args[0].strip().lower()
         acc = accounts.pop(name, None)
         if not acc:
-            await event.reply(f"❌ no account named {name}")
+            await _ereply(event, f"❌ no account named {name}")
             return
         try:
             await acc.relay_off_all()
@@ -3012,17 +3411,17 @@ async def _controller_inner(event):
         data = _session_load()
         data.pop(name, None)
         _session_save(data)
-        await event.reply(f"✅ logged out {name}")
+        await _ereply(event, f"✅ logged out {name}")
         return
 
     if cmd == "join":
         if len(args) < 2:
-            await event.reply(f"Usage: {PREFIX}join <account> <invite_link_or_username>")
+            await _ereply(event, f"Usage: {PREFIX}join <account> <invite_link_or_username>")
             return
         name, link = args[0], args[1]
         acc = _account_by_name(name)
         if not acc or not acc.started:
-            await event.reply(f"❌ account `{name}` not available")
+            await _ereply(event, f"❌ account `{name}` not available")
             return
         try:
             chat = await acc.user.join_chat(link)
@@ -3030,51 +3429,51 @@ async def _controller_inner(event):
                 await acc.user.get_entity(chat.id)
             except Exception:
                 pass
-            await event.reply(f"✅ `{name}` joined: {getattr(chat, 'title', chat.id)} (`{chat.id}`)")
+            await _ereply(event, f"✅ `{name}` joined: {getattr(chat, 'title', chat.id)} (`{chat.id}`)")
         except Exception as e:
             err = str(e)
             if "USER_ALREADY_PARTICIPANT" in err.upper():
-                await event.reply(f"ℹ️ `{name}` already a participant")
+                await _ereply(event, f"ℹ️ `{name}` already a participant")
             elif "INVITE_REQUEST_SENT" in err.upper():
-                await event.reply("📩 join request sent")
+                await _ereply(event, "📩 join request sent")
             else:
-                await event.reply(f"❌ join failed: {type(e).__name__}: {e}")
+                await _ereply(event, f"❌ join failed: {type(e).__name__}: {e}")
         return
 
     if cmd == "resolve":
         if len(args) < 2:
-            await event.reply(f"Usage: {PREFIX}resolve <account> <chat_id>")
+            await _ereply(event, f"Usage: {PREFIX}resolve <account> <chat_id>")
             return
         name, cid_s = args[0], args[1]
         acc = _account_by_name(name)
         if not acc or not acc.started:
-            await event.reply(f"❌ account `{name}` not available")
+            await _ereply(event, f"❌ account `{name}` not available")
             return
         try:
             cid = int(cid_s)
         except ValueError:
-            await event.reply("❌ chat_id must be numeric")
+            await _ereply(event, "❌ chat_id must be numeric")
             return
         ok, err = await acc._resolve_entity(cid)
-        await event.reply(f"✅ `{name}` resolved `{cid}`" if ok else f"❌ resolve failed: {err}")
+        await _ereply(event, f"✅ `{name}` resolved `{cid}`" if ok else f"❌ resolve failed: {err}")
         return
 
     if cmd == "relay":
         if len(args) < 2:
-            await event.reply(f"Usage: {PREFIX}relay <account> <target1> [target2 ...]")
+            await _ereply(event, f"Usage: {PREFIX}relay <account> <target1> [target2 ...]")
             return
         name = args[0]
         acc = _account_by_name(name)
         if not acc or not acc.started:
-            await event.reply(f"❌ account `{name}` not available")
+            await _ereply(event, f"❌ account `{name}` not available")
             return
         try:
             targets = [int(x) for x in args[1:]]
         except ValueError:
-            await event.reply("❌ targets must be numeric chat ids")
+            await _ereply(event, "❌ targets must be numeric chat ids")
             return
         result = await acc.relay_on(event.chat_id, None, targets=targets)
-        await event.reply(result, parse_mode="html")
+        await _ereply(event, result, parse_mode="html")
         return
 
     if cmd in {"leave", "stop"}:
@@ -3085,15 +3484,15 @@ async def _controller_inner(event):
                 r = await acc.relay_off(event.chat_id)
                 results.append(f"{name}: {r}")
                 any_left = True
-        await event.reply("\n".join(results) if any_left else "ℹ️ no relay on this source")
+        await _ereply(event, "\n".join(results) if any_left else "ℹ️ no relay on this source")
         return
 
     if cmd == "leaveall":
         if not accounts:
-            await event.reply("ℹ️ no accounts")
+            await _ereply(event, "ℹ️ no accounts")
             return
         results = [f"{name}: {await acc.relay_off_all()}" for name, acc in accounts.items()]
-        await event.reply("\n".join(results))
+        await _ereply(event, "\n".join(results))
         return
 
     if cmd == "status":
@@ -3107,44 +3506,67 @@ async def _controller_inner(event):
         lines.append(f"MaxLoud: {fx.get('max_loud', True)}")
         lines.append(f"LowLatency: {fx.get('low_latency', True)}")
         lines.append(f"SUDO users: {len(sudo_users)}")
-        await event.reply("\n".join(lines))
+        await _ereply(event, "\n".join(lines))
         return
 
     if cmd in {"start", "panel", "admin", "help"}:
-        await event.reply(menu(), parse_mode="html")
+        await _ereply(event, menu(), parse_mode="html")
         return
 
     if cmd in {"fx", "panel"}:
-        await event.reply(_fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
+        await _ereply(event, _fx_panel_text(), buttons=_fx_panel(), parse_mode="html")
+        return
+
+    if cmd in {"screen", "screenshare"}:
+        if not accounts:
+            await _ereply(event, f"📭 no accounts. Use {PREFIX}login <name>")
+            return
+        acc = _account_by_name(args[0]) if args else next(iter(accounts.values()))
+        if not acc or not acc.started:
+            await _ereply(event, "❌ account not available")
+            return
+        try:
+            ok, err = await screenshare_start(event.chat_id, acc)
+        except Exception as e:
+            ok, err = False, f"{type(e).__name__}: {e}"
+        await _ereply(event, ("🖥️ <b>SCREEN SHARE ON</b>" if ok else f"❌ screen share failed: {err}"), parse_mode="html")
+        return
+
+    if cmd in {"screenoff", "stopscreen"}:
+        try:
+            ok, err = await screenshare_stop(event.chat_id)
+        except Exception as e:
+            ok, err = False, f"{type(e).__name__}: {e}"
+        await _ereply(event, ("🛑 <b>SCREEN SHARE OFF</b>" if ok else "ℹ️ screen share not running"), parse_mode="html")
         return
 
     if cmd in {"volume", "gain", "loudness", "bass", "treble"}:
         if not args:
-            await event.reply(f"Usage: {PREFIX}{cmd} <value>")
+            await _ereply(event, f"Usage: {PREFIX}{cmd} <value>")
             return
         try:
             value = float(args[0])
         except ValueError:
-            await event.reply("❌ must be a number")
+            await _ereply(event, "❌ must be a number")
             return
         lo, hi, _ = LIMITS[cmd]
         value = max(lo, min(hi, value))
         fx[cmd] = value
-        await event.reply(f"✅ {cmd.upper()} = {fx[cmd]:g} (max {LIMITS[cmd][1]:g})")
+        await _ereply(event, f"✅ {cmd.upper()} = {fx[cmd]:g} (max {LIMITS[cmd][1]:g})")
         return
 
     if cmd == "voiceboost":
         if args and args[0].lower() in {"on", "off"}:
             fx["voiceboost"] = args[0].lower()
-            await event.reply(f"✅ VOICEBOOST {fx['voiceboost']}")
+            await _ereply(event, f"✅ VOICEBOOST {fx['voiceboost']}")
         else:
-            await event.reply(f"Usage: {PREFIX}voiceboost on/off")
+            await _ereply(event, f"Usage: {PREFIX}voiceboost on/off")
         return
 
     if cmd == "voice":
         if not args:
             presets = ", ".join(VOICE_PRESETS.keys())
-            await event.reply(
+            await _ereply(event, 
                 f"🎭 <b>Voice Presets</b>\n\nCurrent: <b>{fx.get('voice_preset', 'off')}</b>\n"
                 f"Presets: {presets}, off",
                 parse_mode="html",
@@ -3154,10 +3576,10 @@ async def _controller_inner(event):
         if pname == "off":
             fx["voice_preset"] = "off"
             fx["pitch_semitones"] = 0.0
-            await event.reply("✅ voice preset = off")
+            await _ereply(event, "✅ voice preset = off")
             return
         if pname not in VOICE_PRESETS:
-            await event.reply(f"❌ unknown preset. Available: {', '.join(VOICE_PRESETS.keys())}")
+            await _ereply(event, f"❌ unknown preset. Available: {', '.join(VOICE_PRESETS.keys())}")
             return
         p = VOICE_PRESETS[pname]
         fx["voice_preset"] = pname
@@ -3171,48 +3593,48 @@ async def _controller_inner(event):
             fx["echo"] = "on"
             fx["echo_delay"] = 8000
             fx["echo_decay"] = 0.4
-        await event.reply(f"🎭 Voice preset = <b>{pname}</b>", parse_mode="html")
+        await _ereply(event, f"🎭 Voice preset = <b>{pname}</b>", parse_mode="html")
         return
 
     if cmd == "pitch":
         if not args:
-            await event.reply(f"Usage: {PREFIX}pitch <-12..12>")
+            await _ereply(event, f"Usage: {PREFIX}pitch <-12..12>")
             return
         try:
             v = float(args[0])
         except ValueError:
-            await event.reply("❌ numeric")
+            await _ereply(event, "❌ numeric")
             return
         v = max(-12.0, min(12.0, v))
         fx["pitch_semitones"] = round(v, 2)
-        await event.reply(f"✅ pitch = {fx['pitch_semitones']:+g} semitones")
+        await _ereply(event, f"✅ pitch = {fx['pitch_semitones']:+g} semitones")
         return
 
     if cmd == "tgain":
         if len(args) < 3:
-            await event.reply(f"Usage: {PREFIX}tgain <account> <target> <0.0-3.0>")
+            await _ereply(event, f"Usage: {PREFIX}tgain <account> <target> <0.0-3.0>")
             return
         name, target_s, g_s = args[0], args[1], args[2]
         acc = _account_by_name(name)
         if not acc or not acc.started:
-            await event.reply(f"❌ account `{name}` not available")
+            await _ereply(event, f"❌ account `{name}` not available")
             return
         try:
             target = int(target_s)
             gain = float(g_s)
         except ValueError:
-            await event.reply("❌ target numeric, gain float")
+            await _ereply(event, "❌ target numeric, gain float")
             return
         ok = acc.set_target_gain(event.chat_id, target, gain)
         if ok:
-            await event.reply(f"✅ {name} → target `{target}` gain = **{gain:.2f}**")
+            await _ereply(event, f"✅ {name} → target `{target}` gain = **{gain:.2f}**")
         else:
-            await event.reply(f"❌ target `{target}` not in relay for this source")
+            await _ereply(event, f"❌ target `{target}` not in relay for this source")
         return
 
     if cmd == "echo":
         if not args:
-            await event.reply(
+            await _ereply(event, 
                 f"🌀 <b>Echo</b>\nState: <b>{fx['echo']}</b>\n"
                 f"Delay: <b>{fx['echo_delay']} ms</b>\nDecay: <b>{fx['echo_decay']:.2f}</b>",
                 parse_mode="html",
@@ -3221,31 +3643,31 @@ async def _controller_inner(event):
         action = args[0].lower()
         if action == "on":
             fx["echo"] = "on"
-            await event.reply("✅ echo ON")
+            await _ereply(event, "✅ echo ON")
         elif action == "off":
             fx["echo"] = "off"
-            await event.reply("✅ echo OFF")
+            await _ereply(event, "✅ echo OFF")
         elif action == "delay" and len(args) >= 2:
             try:
                 v = max(50, min(50000, int(float(args[1]))))
                 fx["echo_delay"] = v
-                await event.reply(f"✅ echo delay = {v} ms")
+                await _ereply(event, f"✅ echo delay = {v} ms")
             except ValueError:
-                await event.reply("❌ delay numeric")
+                await _ereply(event, "❌ delay numeric")
         elif action == "decay" and len(args) >= 2:
             try:
                 v = max(0.0, min(5.0, float(args[1])))
                 fx["echo_decay"] = round(v, 2)
-                await event.reply(f"✅ echo decay = {fx['echo_decay']}")
+                await _ereply(event, f"✅ echo decay = {fx['echo_decay']}")
             except ValueError:
-                await event.reply("❌ decay numeric")
+                await _ereply(event, "❌ decay numeric")
         else:
-            await event.reply(f"Usage: {PREFIX}echo on|off|delay <ms>|decay <v>")
+            await _ereply(event, f"Usage: {PREFIX}echo on|off|delay <ms>|decay <v>")
         return
 
     if cmd == "reverb":
         if not args:
-            await event.reply(
+            await _ereply(event, 
                 f"🏛️ <b>Reverb</b>\nState: <b>{fx['reverb']}</b>\n"
                 f"Room: <b>{fx['reverb_room']}/50000</b>\nDamp: <b>{fx['reverb_damp']:.2f}</b>",
                 parse_mode="html",
@@ -3254,31 +3676,31 @@ async def _controller_inner(event):
         action = args[0].lower()
         if action == "on":
             fx["reverb"] = "on"
-            await event.reply("✅ reverb ON")
+            await _ereply(event, "✅ reverb ON")
         elif action == "off":
             fx["reverb"] = "off"
-            await event.reply("✅ reverb OFF")
+            await _ereply(event, "✅ reverb OFF")
         elif action == "room" and len(args) >= 2:
             try:
                 v = max(0, min(50000, int(float(args[1]))))
                 fx["reverb_room"] = v
-                await event.reply(f"✅ reverb room = {v}/50000")
+                await _ereply(event, f"✅ reverb room = {v}/50000")
             except ValueError:
-                await event.reply("❌ room 0-50000")
+                await _ereply(event, "❌ room 0-50000")
         elif action == "damp" and len(args) >= 2:
             try:
                 v = max(0.0, min(5.0, float(args[1])))
                 fx["reverb_damp"] = round(v, 2)
-                await event.reply(f"✅ reverb damp = {fx['reverb_damp']}")
+                await _ereply(event, f"✅ reverb damp = {fx['reverb_damp']}")
             except ValueError:
-                await event.reply("❌ damp numeric")
+                await _ereply(event, "❌ damp numeric")
         else:
-            await event.reply(f"Usage: {PREFIX}reverb on|off|room <0-50000>|damp <0-5>")
+            await _ereply(event, f"Usage: {PREFIX}reverb on|off|room <0-50000>|damp <0-5>")
         return
 
     if cmd == "glitch":
         if not args:
-            await event.reply(
+            await _ereply(event, 
                 f"⚡ <b>Glitch Mode</b>\nState: <b>{fx.get('glitch', 'off')}</b>\n"
                 f"Intensity: <b>{fx.get('glitch_intensity', 0)}/50000</b>\n"
                 f"Rate: <b>{fx.get('glitch_rate', 0)}/50000</b>",
@@ -3289,41 +3711,41 @@ async def _controller_inner(event):
         modes = {"off", "stutter", "bitcrush", "pitch", "ringmod", "distort", "random"}
         if action in modes:
             fx["glitch"] = action
-            await event.reply(f"✅ glitch = {action}")
+            await _ereply(event, f"✅ glitch = {action}")
         elif action == "intensity" and len(args) >= 2:
             try:
                 v = max(0, min(50000, int(float(args[1]))))
                 fx["glitch_intensity"] = v
-                await event.reply(f"✅ glitch intensity = {v}/50000")
+                await _ereply(event, f"✅ glitch intensity = {v}/50000")
             except ValueError:
-                await event.reply("❌ intensity 0-50000")
+                await _ereply(event, "❌ intensity 0-50000")
         elif action == "rate" and len(args) >= 2:
             try:
                 v = max(0, min(50000, int(float(args[1]))))
                 fx["glitch_rate"] = v
-                await event.reply(f"✅ glitch rate = {v}/50000")
+                await _ereply(event, f"✅ glitch rate = {v}/50000")
             except ValueError:
-                await event.reply("❌ rate 0-50000")
+                await _ereply(event, "❌ rate 0-50000")
         else:
-            await event.reply(f"Usage: {PREFIX}glitch off|stutter|bitcrush|pitch|ringmod|distort|random|intensity <0-50000>|rate <0-50000>")
+            await _ereply(event, f"Usage: {PREFIX}glitch off|stutter|bitcrush|pitch|ringmod|distort|random|intensity <0-50000>|rate <0-50000>")
         return
 
     if cmd == "shadow":
         if len(args) < 2:
-            await event.reply(f"Usage: {PREFIX}shadow <account> <target>")
+            await _ereply(event, f"Usage: {PREFIX}shadow <account> <target>")
             return
         name, target_s = args[0], args[1]
         acc = _account_by_name(name)
         if not acc or not acc.started:
-            await event.reply(f"❌ account `{name}` not available")
+            await _ereply(event, f"❌ account `{name}` not available")
             return
         try:
             target = int(target_s)
         except ValueError:
-            await event.reply("❌ target numeric")
+            await _ereply(event, "❌ target numeric")
             return
         result = await acc.shadow_join(target)
-        await event.reply(result)
+        await _ereply(event, result)
         return
 
     if cmd == "mute":
@@ -3331,11 +3753,11 @@ async def _controller_inner(event):
             acc = _account_by_name(args[0])
             if acc:
                 acc.is_muted = True
-                await event.reply(f"🔇 {args[0]} muted (audio continues)")
+                await _ereply(event, f"🔇 {args[0]} muted (audio continues)")
                 return
         for a in accounts.values():
             a.is_muted = True
-        await event.reply(f"🔇 all muted ({len(accounts)}) — audio continues")
+        await _ereply(event, f"🔇 all muted ({len(accounts)}) — audio continues")
         return
 
     if cmd == "unmute":
@@ -3343,36 +3765,36 @@ async def _controller_inner(event):
             acc = _account_by_name(args[0])
             if acc:
                 acc.is_muted = False
-                await event.reply(f"🔊 {args[0]} unmuted")
+                await _ereply(event, f"🔊 {args[0]} unmuted")
                 return
         for a in accounts.values():
             a.is_muted = False
-        await event.reply(f"🔊 all unmuted ({len(accounts)})")
+        await _ereply(event, f"🔊 all unmuted ({len(accounts)})")
         return
 
     if cmd in {"sudoadd", "sudodel", "sudolist"}:
         if sender_id != OWNER_ID:
-            await event.reply("❌ owner only")
+            await _ereply(event, "❌ owner only")
             return
         if cmd == "sudolist":
             users = "\n".join(f"• <code>{u}</code>" for u in sorted(sudo_users))
-            await event.reply("👑 <b>SUDO</b>\n\n" + (users or "none"), parse_mode="html")
+            await _ereply(event, "👑 <b>SUDO</b>\n\n" + (users or "none"), parse_mode="html")
             return
         if not args or not args[0].lstrip("-").isdigit():
-            await event.reply(f"Usage: {PREFIX}{cmd} <user_id>")
+            await _ereply(event, f"Usage: {PREFIX}{cmd} <user_id>")
             return
         uid = int(args[0])
         if uid == OWNER_ID:
-            await event.reply("owner already has access")
+            await _ereply(event, "owner already has access")
             return
         if cmd == "sudoadd":
             sudo_users.add(uid)
             _sudo_save()
-            await event.reply(f"✅ sudo added: `{uid}`")
+            await _ereply(event, f"✅ sudo added: `{uid}`")
         else:
             sudo_users.discard(uid)
             _sudo_save()
-            await event.reply(f"✅ sudo removed: `{uid}`")
+            await _ereply(event, f"✅ sudo removed: `{uid}`")
         return
 
     if cmd in {"db", "dbstatus", "status"}:
@@ -3388,10 +3810,10 @@ async def _controller_inner(event):
             f"Limit bypass: <b>{'ON' if LIMIT_BYPASS else 'OFF'}</b>",
             f"Volume max: <b>{FX_HARD_CAP:g}</b> · Gain max: <b>±{GAIN_MAX/GAIN_DB_SCALE:g} dB</b>",
         ]
-        await event.reply("\n".join(lines), parse_mode="html")
+        await _ereply(event, "\n".join(lines), parse_mode="html")
         return
 
-    await event.reply(menu(), parse_mode="html")
+    await _ereply(event, menu(), parse_mode="html")
 
 
 def menu():
@@ -3437,6 +3859,11 @@ def menu():
         f"{PREFIX}mute [account] / {PREFIX}unmute [account]\n\n"
         "🎛️ <b>FX PANEL</b>\n"
         f"{PREFIX}fx  or  {PREFIX}panel\n\n"
+        "🖥️ <b>SCREEN SHARE</b>\n"
+        f"{PREFIX}screen [account]\n"
+        f"{PREFIX}screenoff\n\n"
+        "📱 <b>BOTTOM KEYBOARD</b>\n"
+        "Neeche wale buttons DM aur group dono me kaam karte hain.\n\n"
         "👑 <b>SUDO</b>\n"
         f"{PREFIX}sudoadd / {PREFIX}sudodel / {PREFIX}sudolist\n\n"
         "🗄️ <b>STORAGE / LIMIT</b>\n"
@@ -3525,6 +3952,28 @@ async def main():
         print(f"💥 bot start failed: {type(e).__name__}: {e}", flush=True)
         return
 
+    try:
+        from telethon.tl.functions.bots import SetBotCommandsRequest
+        from telethon.tl.types import BotCommand, BotCommandScopeDefault
+        _cmds = [
+            ("start", "Open menu + bottom keyboard"),
+            ("fx", "FX control panel"),
+            ("relay", "VC join: /relay <account> <target_id>"),
+            ("leave", "VC leave this chat"),
+            ("screen", "Screen share: /screen [account]"),
+            ("screenoff", "Stop screen share"),
+            ("status", "Bot status"),
+            ("accounts", "Account list"),
+            ("login", "Login account: /login <name>"),
+            ("cancel", "Cancel current step"),
+        ]
+        await bot(SetBotCommandsRequest(
+            scope=BotCommandScopeDefault(), lang_code="",
+            commands=[BotCommand(c, fstr(d)) for c, d in _cmds],
+        ))
+    except Exception as e:
+        print(f"⚠️ set commands failed: {type(e).__name__}: {e}", flush=True)
+
     @bot.on(events.NewMessage(pattern="^" + re.escape(PREFIX)))
     async def _on_cmd(event):
         try:
@@ -3532,12 +3981,36 @@ async def main():
         except Exception as e:
             print(f"❌ _on_cmd err: {type(e).__name__}: {e}", flush=True)
 
+    @bot.on(events.NewMessage(func=lambda e: bool(e.raw_text) and not e.raw_text.startswith(PREFIX)))
+    async def _on_nav(event):
+        try:
+            await nav_handler(event)
+        except Exception as e:
+            print(f"❌ _on_nav err: {type(e).__name__}: {e}", flush=True)
+
     @bot.on(events.CallbackQuery())
     async def _on_cb(event):
         try:
             await fx_callback(event)
         except Exception as e:
             print(f"❌ _on_cb err: {type(e).__name__}: {e}", flush=True)
+
+    try:
+        @bot.on(events.ChatAction())
+        async def _on_chat_action(event):
+            try:
+                if not (event.user_added or event.created):
+                    return
+                me = await bot.get_me()
+                if me.id in list(event.user_ids or []):
+                    await bot.send_message(
+                        event.chat_id, fancy_html(menu()),
+                        parse_mode="html", buttons=_main_keyboard()
+                    )
+            except Exception as e:
+                print(f"❌ _on_chat_action err: {type(e).__name__}: {e}", flush=True)
+    except Exception:
+        pass
 
     if watchdog_task is None:
         watchdog_task = asyncio.create_task(_relay_watchdog())

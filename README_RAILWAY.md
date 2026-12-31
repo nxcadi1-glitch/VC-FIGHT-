@@ -53,6 +53,40 @@
    Session string goes straight into MongoDB, so it survives redeploys.
 7. Use: `/relay <account> <target>` then `/fx` panel / `/fight` / `/hot` / `/volume 400000`.
 
+
+## UI update (v1.3) — bottom keyboard + fancy font
+
+- Bottom persistent reply keyboard (ReplyKeyboardMarkup, resize + persistent), shown in DM and in groups:
+  `🚀 HELP / MENU` · `🟢 VC JOIN` / `🔴 VC LEAVE` · `🖥️ SCREEN SHARE` / `🌓 SCREEN OFF` ·
+  `🎵 MUSIC MODE` / `⚔️ FIGHT MODE` · `🔥 HOT MODE` / `✨ CLEAR LOUD` ·
+  `🔇 MUTE` / `🔊 UNMUTE` · `👤 ACCOUNTS` / `📊 STATUS` · `🎛️ CONTROL PANEL`
+- Every bot reply re-attaches the keyboard (helper `_ereply`), so it also appears in groups.
+  When the bot is added to a group, it posts the menu + keyboard (`ChatAction` handler).
+- Button actions:
+  - `🟢 VC JOIN` -> choose account (inline picker if more than one) -> send the target chat id -> relay starts.
+  - `🔴 VC LEAVE` -> relay off in the current chat.
+  - `🖥️ SCREEN SHARE` / `🌓 SCREEN OFF` -> start/stop screenshare (also `/screen [account]`, `/screenoff`).
+  - `🎵 / ⚔️ / 🔥 / ✨` -> same as `/music`, `/fight`, `/hot`, `/cleanloud`.
+  - `🔇 / 🔊` -> mute/unmute all accounts. `👤 ACCOUNTS` -> `/accounts`. `📊 STATUS` -> `/status`.
+  - `🎛️ CONTROL PANEL` -> FX panel with inline buttons.
+  - `/cancel` -> abort a pending VC JOIN prompt.
+- Fancy UI font on ALL bot text (messages, menu, FX panel, inline button labels, toasts):
+  uppercase -> math bold, lowercase -> small caps, digits -> bold digits (style of the sample font).
+  HTML tags, `&lt;` entities and URLs are not touched; incoming text is normalised back, so
+  fancy-copied commands and bottom-keyboard button texts still work.
+
+### Group usage (important)
+
+Telegram Privacy Mode is enabled by default for bots: in groups a bot only receives commands
+and replies. Bottom-keyboard button presses are plain text, so to make them work in a group
+do ONE of these:
+
+1. Make the bot an **admin** in the group (bots that are admins receive all messages), or
+2. BotFather -> `/setprivacy` -> select the bot -> **Disable** (then remove and re-add the bot
+   to the group for the change to take effect).
+
+Then send `/start` (or any command) in the group — the bottom keyboard appears.
+
 ## Command prefix
 
 - All commands now use a slash instead of a dollar sign: `/relay`, `/fx`, `/fight`, `/login`, `/status` ...

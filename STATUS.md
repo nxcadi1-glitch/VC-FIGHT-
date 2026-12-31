@@ -1,4 +1,23 @@
 # STATUS — newulimate (TOXIC RELAY, Railway)
+- ## 2026-12-31 — v1.3
+- Bottom reply keyboard (Telegram ReplyKeyboardMarkup, persistent + resize), same style as the reference screenshot, works in DM and groups:
+  - Row: 🚀 HELP / MENU
+  - 🟢 VC JOIN · 🔴 VC LEAVE
+  - 🖥️ SCREEN SHARE · 🌓 SCREEN OFF
+  - 🎵 MUSIC MODE · ⚔️ FIGHT MODE
+  - 🔥 HOT MODE · ✨ CLEAR LOUD
+  - 🔇 MUTE · 🔊 UNMUTE
+  - 👤 ACCOUNTS · 📊 STATUS
+  - Row: 🎛️ CONTROL PANEL
+  - Every bot reply re-attaches the keyboard (helper `_ereply`), so the keyboard shows in groups too. When the bot is added to a group it posts the menu + keyboard (ChatAction handler).
+  - VC JOIN flow: press button -> pick account (inline buttons if more than one) -> send target chat id -> relay starts. `/cancel` aborts.
+  - SCREEN SHARE / SCREEN OFF buttons call screenshare_start / screenshare_stop.
+  - New commands: `/screen [account]`, `/screenoff`, `/cancel`.
+  - Bot command list registered via SetBotCommandsRequest (appears in the "/" menu).
+- Fancy UI font applied to ALL bot text (replies, menu, FX panel, inline button labels, callback toasts):
+  UPPERCASE -> math bold (A-Z), lowercase -> small caps (a-z), digits -> bold digits; same style as the sample font 𝐍 x ᴄ  𝐀 ᴅ ɪ.
+  HTML tags, entities (&lt;) and URLs are left untouched. Incoming text is de-fancified (`_de_fancy`) so fancy-copied commands and button texts still work.
+- NOTE for groups: Telegram privacy mode is ON by default, so the bot only receives commands/replies in groups. Either make the bot an admin in the group, or BotFather -> /setprivacy -> Disable (then re-add the bot to the group). Otherwise bottom-keyboard presses in groups are not delivered to the bot.
 
 - ## 2026-12-31 — v1.2
 - Prefix changed: PREFIX default `$` → `/` (newulimate.py, .env.example); removed duplicate slash-menu handler; /login now goes to login flow; cmd parsing strips @botname.
