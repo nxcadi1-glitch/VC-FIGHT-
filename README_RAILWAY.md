@@ -1,5 +1,36 @@
 # TOXIC RELAY — Railway + MongoDB build
 
+## v4.0 (2027-01-01) — tumhara UI + Audio Studio voice engine + `/approve`
+
+**Is version me kya hua**
+
+- **Audio engine pura badal diya.** Purana FX chain (glitch, pitch, ringmod, purane
+  voice presets, mute_audio loop, FX PANEL) sab hata diya. Ab sirf ek saaf engine:
+  `EQ/clarity -> denoise -> auto-loudness -> compressor -> volume -> drive ->
+   echo -> reverb -> width -> limiter` (wahi Audio Studio / v9 PRO engine).
+- **🎚️ VOICE ENGINE** button (main menu + bottom keyboard dono me):
+  - 3 pages: `🎙 Voice` (Loudness, Auto Loudness, Clarity, Denoise, Compressor) ·
+    `🎼 Tone` (Bass, Treble, Stereo width) · `🌀 Effects` (Echo, Echo delay, Reverb, Overdrive)
+  - kisi setting pe tap karo -> `➖ LESS` / `➕ MORE` / `✏️ SET EXACT` (number bhejo)
+  - `🛡 Limiter: ON/OFF` · `🎯 PRESETS` (Clear / Loud / Extreme / MAX / Bass / Echo Hall / Flat)
+  - change turant live lagta hai aur MongoDB (`state` → `voice_settings`) me save hota hai
+- MUSIC / FIGHT / HOT / CLEAR buttons ab preset lagate hain:
+  `music -> Bass` · `fight -> Extreme` · `hot -> MAX` · `clear -> Clear`.
+- **🔇 MUTE** ab audio pause karta hai, **🔊 UNMUTE** se wapas chalu.
+- **`/approve` — naye users ko access do**
+  - kisi ke message pe **reply** karke `/approve`
+  - ya `/approve <user_id>`
+  - ya `/approve @username`
+  - `/unapprove <user_id>` (ya `/deny`) — access wapas lena
+  - `/approved` — approved users ki list · `/pending` — pending requests
+  - Jo user approved nahi hai wo `/start` dabaye to bot **owner ko** ✅ APPROVE / ❌ DENY
+    buttons wala message bhejta hai — ek tap me access mil jata hai.
+  - Approved list MongoDB `state` (`approved_users`, `pending_users`) me save hoti hai,
+    restart ke baad bhi rehti hai.
+- Baaki slash commands pehle jaise disabled hain — sirf `/start`, `/help` aur `/approve`
+  family chalti hai (wahi "/" menu me list hoti hain).
+
+
 ## Fix log (2026-12-31) — `ImportError: cannot import name 'PyTgCalls'`
 
 - **Cause:** `requirements.txt` asked for `pytgcalls>=2.2.0`, but the PyTgCalls v2/v3 library is published on PyPI as **`py-tgcalls`** (with a hyphen). The package named `pytgcalls` is the old v1 package (latest 2.1.0, uses `tgcalls`) and has no `PyTgCalls` class — that is why the import crashed at line 31.
@@ -135,79 +166,3 @@ Fixes:
   Every step has a ❌ CANCEL button; nothing is typed as a command, just plain text when the bot asks.
 - The persistent bottom reply keyboard is unchanged and still works (it opens the same inline menus).
 - Sessions/sudo storage, audio FX, screen share and relay logic are untouched from v1.4.
-
-
-## v2.0 (2026-12-31) — MERGED BOT: TOXIC RELAY — VOICE PRO
-
-Do bot ek ho gaye: ye bot (buttons / bottom keyboard / MongoDB sessions / screen share /
-startup guard) + Audio Forwarder v9 PRO (voice engine + mute bypass).
-
-### 1) Voice engine (naya, v9 PRO se)
-- Purana FX chain hata diya, uski jagah clean voice pipeline:
-  `mix -> EQ/clarity -> denoise -> auto-loudness -> compressor -> volume -> drive ->
-   echo -> reverb -> width -> limiter`
-- Default already MAX loud (Loudness 1000%, Auto-Loud 5, Compressor 5, Limiter ON) —
-  chhoti/quiet awaaz bhi upar uthti hai aur pause ke baad dabti nahi.
-- **🎚 VOICE ENGINE** button (main menu me):
-  - 3 pages: `🎙 Voice` (Loudness, Auto Loudness, Clarity, Denoise, Compressor) ·
-    `🎼 Tone` (Bass, Treble, Stereo width) · `🌀 Effects` (Echo, Echo delay, Reverb, Overdrive)
-  - har setting ke aage `➖` / `➕` buttons (change turant sab accounts pe live)
-  - `🛡 Limiter: ON/OFF`
-  - `🎯 Presets`: Clear Voice · Loud · Extreme · MAX VOICE · Bass Boost · Echo Hall · Flat
-- Bottom keyboard ke mode buttons ab inhi presets ko lagate hain:
-  `MUSIC MODE -> Bass Boost` · `FIGHT MODE -> Extreme` · `HOT MODE -> MAX VOICE` ·
-  `CLEAR LOUD -> Clear Voice`
-- Settings MongoDB `state` collection me `voice_settings` ke naam se save hoti hain.
-
-### 2) 🛡 MUTE BYPASS (per account, v9 PRO se)
-Account par tap karo -> **🛡 MUTE BYPASS** (ya main menu ka 🛡 MUTE BYPASS button):
-- **🔀 Speaker track** — audio SPEAKER (screen-share) track se jata hai, group ka mic-mute
-  is par lagta hi nahi. (Library me speaker track na ho to apne aap microphone pe fallback.)
-- **🛡 Auto-Unmute** — group jab mute kare (Telegram ke group-call updates se turant pata
-  chalta hai) aur account ke paas *Manage Video Chats* right ho, to khud ko wapas unmute.
-- **🔁 Relay via** — audio kisi doosre account (helper) se nikalti hai. Helper ko target
-  group me member hona chahiye. Toggle dabate hi helper target calls me join ho jata hai.
-- **🕵️ Account hide** — target group me account ko **anonymous admin** bana deta hai
-  (naam ki jagah group dikhta hai). "Apply hide now" sab targets pe lagata hai.
-- Screen par live status: group-muted?, hide ON/OFF, speaker ON/OFF, auto-unmute hits,
-  relay helper, bypass se bheje gaye frames.
-- Settings `bypass_settings` ke naam se save hoti hain, restart pe wapas lag jati hain.
-
-### 3) Saaf-suthra code + samajhne layak UI
-- 700+ line ka dead slash-command code hata diya (bot pehle se button-only tha).
-- `LIMIT_BYPASS`, `FX_HARD_CAP`, `GAIN_MAX`, purane FX sliders / glitch / ringmod /
-  mute_audio wala purana `process_pcm` — sab hata diya. Ek hi audio engine hai.
-- **🔇 MUTE** ab kuch karta hai: audio pause ho jati hai, **🔊 UNMUTE** se wapas chalu.
-- Bottom keyboard: `🎛️ CONTROL PANEL` -> `🎚️ VOICE ENGINE` (wahi voice panel kholta hai).
-
-### Changed files
-- `newulimate.py` — merged bot (v2.0)
-- `requirements.txt` — added `scipy>=1.11.0` (EQ/clarity filters)
-- `README_RAILWAY.md`, `STATUS.md` — updated
-
-### Tested
-- Local mock harness (58 checks): all menu/voice buttons, presets, per-setting +/- limits,
-  PCM pipeline (loud + silence), frame sending on MICROPHONE vs SPEAKER device, pause on
-  mute, helper relay routing, unmute, anonymous-admin request, mute-watch raw update,
-  bottom keyboard navigation.
-- Real Telegram run still happens on Railway after redeploy.
-
-
-## UI update (v3.0) — bottom keyboard only (no inline buttons)
-
-- Every inline button / callback is gone. All menus are driven by the **bottom reply keyboard**.
-- The keyboard changes with the screen:
-  - **Main**: HELP / MENU · VC JOIN · VC LEAVE · SCREEN SHARE · SCREEN OFF · MUSIC/FIGHT/HOT/CLEAR ·
-    MUTE / UNMUTE · ACCOUNTS · STATUS · VOICE ENGINE · MUTE BYPASS
-  - **ACCOUNTS**: each account (🟢/🔴 name) · ADD ACCOUNT · MUTE BYPASS · REFRESH · MENU
-  - **Account**: VC JOIN · SCREEN SHARE · MUTE BYPASS · TOGGLE MUTE · LOGOUT · ACCOUNTS
-  - **MUTE BYPASS**: Account hide · Speaker track · Auto-Unmute · Relay via · Apply hide now · BACK
-  - **VOICE ENGINE**: 🎙 VOICE / 🎼 TONE / 🌀 EFFECTS tabs · one button per setting with its live value ·
-    🛡 Limiter · 🎯 PRESETS · MENU
-  - **Setting**: ➖ LESS / ➕ MORE (one step) · ✏️ SET EXACT (send a number) · BACK · PRESETS
-  - **Prompts** (add account / VC JOIN target / SET EXACT): ❌ CANCEL
-- Voice engine stays exactly the fight_v9 PRO engine (Audio Studio):
-  EQ/clarity, denoise, auto loudness, compressor, volume, overdrive, echo, reverb,
-  stereo width, limiter + presets (clear / loud / extreme / MAX / bass / hall / flat).
-- LOGOUT asks for confirmation (✅ YES, LOGOUT / ❌ NO).
-- The previous panel message is removed when the next screen is sent, so the chat stays clean.

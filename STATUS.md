@@ -1,65 +1,33 @@
-# STATUS — newulimate (TOXIC RELAY — VOICE PRO, Railway)
-- ## 2026-12-31 — v3.0  (bottom keyboard ONLY — inline buttons removed)
-  - **All inline keyboards removed.** No `Button.inline`, no `CallbackQuery` handler,
-    no `ui:` callbacks. Every screen is a normal message + a **bottom reply keyboard**
-    (ReplyKeyboardMarkup, persistent/resize). Pressing a bottom button = plain text,
-    mapped back to its action through `ui_keymap` (per chat+user) + `_NAV_FALLBACK`.
-  - Context switches the bottom keyboard:
-      * main   : HELP/MENU, VC JOIN, VC LEAVE, SCREEN SHARE, SCREEN OFF,
-                 MUSIC/FIGHT/HOT/CLEAR, MUTE/UNMUTE, ACCOUNTS, STATUS,
-                 VOICE ENGINE, MUTE BYPASS
-      * accounts: one button per account (🟢/🔴 name), ADD ACCOUNT, MUTE BYPASS,
-                 REFRESH, MENU
-      * account : VC JOIN, SCREEN SHARE, MUTE BYPASS, TOGGLE MUTE, LOGOUT, ACCOUNTS
-      * bypass  : hide / speaker / auto-unmute / relay-via toggles, APPLY HIDE NOW,
-                 BACK, MENU
-      * voice   : tabs 🎙 VOICE / 🎼 TONE / 🌀 EFFECTS, one button per setting
-                 (label + live value), 🛡 Limiter, 🎯 PRESETS, MENU
-      * param   : ➖ LESS / ➕ MORE (one step), ✏️ SET EXACT (text input),
-                 BACK, PRESETS
-      * prompts : ❌ CANCEL  (login wizard, VC JOIN target, SET EXACT)
-  - LOGOUT now asks confirmation via bottom keyboard (✅ YES, LOGOUT / ❌ NO).
-  - `ui_show()` keeps the chat clean: the previous panel message is deleted after a new
-    screen is sent (best effort; ignored if Telegram refuses).
-  - Voice engine unchanged = fight_v9 PRO code exactly (Audio Studio): EQ/clarity,
-    denoise, auto-loudness (agc), compressor, volume, drive/overdrive, echo + delay,
-    reverb, stereo width, limiter; presets clear/loud/extreme/max/bass/hall/flat;
-    mode buttons music->bass, fight->extreme, hot->max, clear->clear.
-    Constants aliased to the original names (audio_config / DEFAULT_AUDIO /
-    AUDIO_LIMITS / PRESETS).
-  - Still no slash commands (`/start` only opens the menu).
-  - Verified with the local mock harness: 65 checks pass (main/accounts/account/bypass
-    screens, voice tabs + param screens + ➖/➕ + SET EXACT + presets + limiter,
-    VC JOIN flow, add-account wizard + cancel, logout confirm + removal, mode/mute/
-    status buttons, no label collisions in any keyboard, zero inline button code).
-    Real Telegram run still happens on Railway.
+# STATUS — newulimate (TOXIC RELAY — VOICE PRO v4.0, Railway)
+- ## 2027-01-01 — v4.0  (v1.5 UI + Audio Studio voice engine + /approve)
+  - Base = v1.5 (inline-button UI + bottom keyboard). Audio engine = v3.0's Audio Studio.
+  - **Removed (old voice stuff):** `fx` dict + LIMITS + `_apply_fx_change` + `_apply_glitch`,
+    old `process_pcm` (glitch/ringmod/pitch/ultra-loud chain), old voice presets
+    (robot/deep/chipmunk/demon/echo_king), `voice_preset`/`pitch_semitones`/`ultra_loud`/
+    `low_latency`/`max_loud` keys, mute_audio loop (`_load_mute_audio_pcm`,
+    `_MUTE_AUDIO_CACHE`, `acc.mute_audio_pcm/_mute_pos`), FX PANEL UI + `fx_callback`,
+    and the whole ~700-line dead slash-command block behind the disabled `return`.
+  - **Added (voice engine, from v3.0):** `biquad_sos`, `ramp`, `RingDelay`, `VoiceProcessor`,
+    `mix_frames`, `process_pcm` (per account+source processor), `voice_cfg`,
+    `VOICE_LIMITS`, `VOICE_DEFAULTS`, `VOICE_PRESETS`, `VOICE_PAGES`, `MODE_PRESET`,
+    `_save_voice` / `_load_voice` (Mongo `state` → `voice_settings`), `apply_voice_preset`, `vadj`.
+  - **UI (inline buttons, v1.5 style):** main menu button `🎚️ VOICE ENGINE` (`ui:voice`),
+    pages `ui:vpage:<page>`, params `ui:vparam:<key>`, `ui:vadj:<key>:±step`,
+    `ui:vset:<key>` (pending text input), `ui:vlim`, `ui:vpresets`, `ui:vpr:<preset>`.
+    Bottom keyboard `🎛️ CONTROL PANEL` → `🎚️ VOICE ENGINE`; `panel` nav action → voice panel.
+  - Mode buttons (MUSIC/FIGHT/HOT/CLEAR) now map to presets: bass / extreme / max / clear.
+  - MUTE now pauses relay audio (frame handler returns early), UNMUTE resumes.
+  - Frame handler uses `mix_frames` (sum, no /N drop) + silence skip.
+  - **Added `/approve` access control:** `/approve` (reply | id | @username), `/unapprove`,
+    `/deny`, `/approved`, `/pending`. Unapproved `/start` → request saved + owner gets a
+    message with ✅ APPROVE / ❌ DENY inline buttons (`apr:ok:<uid>` / `apr:no:<uid>`).
+    `approved_users` + `pending_users` persisted in Mongo `state`.
+    `_is_authorized` now also allows `approved_users`.
+  - `SetBotCommandsRequest` now lists `/start /help /approve /unapprove /approved /pending`.
+  - requirements.txt: + `scipy>=1.11.0` (EQ/clarity filters; engine still works without it).
+  - **Verification:** `py_compile` OK + AST undefined-name scan clean. NOT executed here
+    (no Telegram credentials/network in sandbox) — deploy on Railway and check logs.
 
-- ## 2026-12-31 — v2.0  (MERGED: v1.5 bot + fight_v9 PRO voice engine + mute bypass)
-  - Audio: old FX chain (process_pcm / glitch / LIMIT_BYPASS caps / FX panel) removed.
-    New `VoiceProcessor` (from Audio Forwarder v9 PRO):
-    EQ/clarity -> denoise -> auto-loudness -> compressor -> volume -> drive -> echo ->
-    reverb -> width -> limiter. One processor per account+source.
-  - New `voice_cfg` + `VOICE_LIMITS` + `VOICE_PRESETS` (clear/loud/extreme/max/bass/hall/flat),
-    persisted in MongoDB state as `voice_settings`. Bottom-keyboard modes map to presets:
-    music->bass, fight->extreme, hot->max, clear->clear.
-  - New UI: `🎚 VOICE ENGINE` panel (3 pages: Voice / Tone / Effects, ➖/➕ per setting,
-    Limiter toggle, Presets page). `🎛️ FX PANEL` button and bottom-keyboard
-    `🎛️ CONTROL PANEL` label are gone (label is now `🎚️ VOICE ENGINE`).
-  - New per-account `🛡 MUTE BYPASS` (from v9 PRO):
-      * 🔀 speaker track — send_frame on Device.SPEAKER (auto-fallback to MICROPHONE)
-      * 🛡 auto-unmute — Telethon raw UpdateGroupCallParticipants watch -> call.unmute()
-      * 🔁 relay via helper — helper account joins targets, frames sent via its PyTgCalls
-      * 🕵️ account hide — channels.EditAdminRequest with anonymous=True (+ 'Apply hide now')
-    Persisted in MongoDB state as `bypass_settings`; applied when accounts load/login.
-  - Frame handler: uses v9 `mix_frames` (sum, no /N drop), drops silence frames,
-    respects `is_muted` (MUTE now really pauses audio, UNMUTE resumes).
-  - Removed ~700 lines of dead slash-command code after the v1.5 disabled-return.
-  - Removed old mute_audio loop / _load_mute_audio_pcm / _MUTE_AUDIO_CACHE.
-  - requirements.txt: + scipy>=1.11.0 (EQ filters; engine also works without it).
-  - Tested with local mock harness (58 checks) + extra bypass tests: all pass.
-  - Real Telegram run: redeploy on Railway with the new zip.
-
-# STATUS — newulimate (TOXIC RELAY, Railway)
 - ## 2026-12-31 — v1.5  (slash commands removed, UI-button-only)
   - `controller` now returns right after `/start` (which opens the button menu) — every `/xxx`
     command is dead. `SetBotCommandsRequest(commands=[])` clears the "/" command list.
