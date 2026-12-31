@@ -81,7 +81,7 @@ OWNER_IDS = {
 OWNER_ID = min(OWNER_IDS) if OWNER_IDS else 0
 
 PHONE = os.getenv("PHONE_NUMBER", "").strip()
-PREFIX = os.getenv("PREFIX", "$")
+PREFIX = os.getenv("PREFIX", "/")
 
 SESSIONS_FILE = os.getenv("SESSIONS_FILE", "./data/sessions.json")
 SS_DIR = os.getenv("SS_DIR", os.path.join(tempfile.gettempdir(), "classy_screenshare"))
@@ -2367,7 +2367,7 @@ async def screenshare_stop(chat_id):
 async def _login_code(chat_id, code):
     st = pending_logins.get(chat_id)
     if not st:
-        return "❌ no login in progress. Start with $login <name>"
+        return f"❌ no login in progress. Start with {PREFIX}login <name>"
     client = st["client"]
     try:
         await client.sign_in(
@@ -2664,7 +2664,7 @@ async def _controller_inner(event):
     rate_limit[sender_id] = now
 
     words = text.split()
-    if words and words[0].lower() in {"/start", "/help", "/login"}:
+    if words and words[0].lower().split("@", 1)[0] in {"/start", "/help"}:
         await event.reply(menu(), parse_mode="html")
         return
 
@@ -2673,9 +2673,9 @@ async def _controller_inner(event):
     parts = text[len(PREFIX):].split()
     if not parts:
         return
-    cmd = parts[0].lower()
+    cmd = parts[0].lower().split("@", 1)[0]
     args = parts[1:]
-    print(f"⌨️  ${cmd} from {sender_id}: {args[:3]}", flush=True)
+    print(f"⌨️  {PREFIX}{cmd} from {sender_id}: {args[:3]}", flush=True)
 
     if not OWNER_ID and cmd in {"login", "phone", "otp", "2fa"}:
         OWNER_ID = sender_id
@@ -2915,7 +2915,7 @@ async def _controller_inner(event):
             await event.reply("❌ Invalid name. Allowed: A-Z, a-z, 0-9, _, -. Length 2-32.")
             return
         if name in accounts:
-            await event.reply(f"❌ account `{name}` already exists. Use $logout {name} first.")
+            await event.reply(f"❌ account `{name}` already exists. Use {PREFIX}logout {name} first.")
             return
         pending_logins[sender_id] = {
             "name": name, "phone": None,
@@ -2980,7 +2980,7 @@ async def _controller_inner(event):
 
     if cmd == "accounts":
         if not accounts:
-            await event.reply("📭 no accounts. Use $login <name>")
+            await event.reply(f"📭 no accounts. Use {PREFIX}login <name>")
             return
         lines = [f"**Accounts** ({len(accounts)})"]
         for name, acc in accounts.items():
@@ -3525,19 +3525,12 @@ async def main():
         print(f"💥 bot start failed: {type(e).__name__}: {e}", flush=True)
         return
 
-    @bot.on(events.NewMessage(pattern=f"\\{PREFIX}"))
+    @bot.on(events.NewMessage(pattern="^" + re.escape(PREFIX)))
     async def _on_cmd(event):
         try:
             await controller(event)
         except Exception as e:
             print(f"❌ _on_cmd err: {type(e).__name__}: {e}", flush=True)
-
-    @bot.on(events.NewMessage(pattern=r"^/(start|help|login)"))
-    async def _on_slash(event):
-        try:
-            await event.reply(menu(), parse_mode="html")
-        except Exception as e:
-            print(f"❌ _on_slash err: {e}", flush=True)
 
     @bot.on(events.CallbackQuery())
     async def _on_cb(event):

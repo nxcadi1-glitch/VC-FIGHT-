@@ -13,7 +13,8 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN pip install --upgrade pip setuptools wheel \
-    && pip install -r requirements.txt
+    && pip install --prefer-binary -r requirements.txt \
+    && python -c "from pytgcalls import PyTgCalls; from pytgcalls import filters; from pytgcalls.types import Device, Direction, ExternalMedia, MediaStream, RecordStream, StreamFrames; from pytgcalls.types.raw import AudioParameters; from ntgcalls import MediaSource; print('deps OK')"
 
 COPY . .
 

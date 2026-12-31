@@ -1,5 +1,12 @@
 # TOXIC RELAY — Railway + MongoDB build
 
+## Fix log (2026-12-31) — `ImportError: cannot import name 'PyTgCalls'`
+
+- **Cause:** `requirements.txt` asked for `pytgcalls>=2.2.0`, but the PyTgCalls v2/v3 library is published on PyPI as **`py-tgcalls`** (with a hyphen). The package named `pytgcalls` is the old v1 package (latest 2.1.0, uses `tgcalls`) and has no `PyTgCalls` class — that is why the import crashed at line 31.
+- **Fix:** dependency switched to `py-tgcalls==2.3.3` + `ntgcalls>=2.2.5,<3.0.0` (matches the 2.x API this code uses: `MediaStream`, `RecordStream`, `StreamFrames`, `send_frame`, `tg_filters.stream_frame`, `Device`, `Direction`, `ExternalMedia`, `AudioParameters`).
+- **Dockerfile:** installs with `--prefer-binary` (uses the prebuilt ntgcalls wheel instead of compiling) and runs an import self-test during build, so a dependency problem fails at build time instead of at runtime.
+- No change to `newulimate.py`.
+
 ## What changed in this version
 
 1. **Voice limit bypass / raised limits**
@@ -36,17 +43,22 @@
    | `OWNER_ID` | your telegram user id |
    | `MONGO_URL` | `mongodb://...` (from Railway Mongo service, reference variable `${{Mongo.MONGO_URL}}`) |
    | `LIMIT_BYPASS` | `1` |
-   | `PREFIX` | `$` |
+   | `PREFIX` | `/` |
 
 5. Deploy. Logs should show:
    `🗄️ storage: MongoDB toxic_relay · limit_bypass=ON`
    `🩺 health server listening on :8080`
    `🟢 Bot ready! Accounts: N`
-6. Login userbot accounts once via bot: `$login <name>` → `$phone +91...` → `$otp 12345` → `$2fa <pass>`.
+6. Login userbot accounts once via bot: `/login <name>` → `/phone +91...` → `/otp 12345` → `/2fa <pass>`.
    Session string goes straight into MongoDB, so it survives redeploys.
-7. Use: `$relay <account> <target>` then `$fx` panel / `$fight` / `$hot` / `$volume 400000`.
+7. Use: `/relay <account> <target>` then `/fx` panel / `/fight` / `/hot` / `/volume 400000`.
+
+## Command prefix
+
+- All commands now use a slash instead of a dollar sign: `/relay`, `/fx`, `/fight`, `/login`, `/status` ...
+- If you set the `PREFIX` variable in Railway it must stay `/`.
 
 ## Notes
 
-- `$db` shows whether MongoDB is actually connected.
+- `/db` shows whether MongoDB is actually connected.
 - Environment variables are read from Railway Variables, `load_dotenv()` is only for local runs.
