@@ -1,4 +1,21 @@
 # STATUS — newulimate (TOXIC RELAY, Railway)
+- ## 2026-12-31 — v1.4  (bot "started" then hung forever after `Starting TOXIC RELAY bot...`)
+  - Root cause A (hang): `Account.start()` called `user.start()` — when a saved session is
+    expired/unauthorized Telethon asks for the phone number on stdin, which blocks forever
+    inside a container (no TTY) → startup never reached `bot.start()`.
+    Fix: `connect()` + `is_user_authorized()` check, no interactive prompt, 45/30/60s timeouts.
+  - Root cause B (hang): `bot.start()` / Telegram RPC had no timeout, so a half-open
+    connection left the process alive-but-silent (Railway showed "Active", no error).
+    Fix: 3 attempts × 60s timeout for `bot.start()`, 20s timeout for SetBotCommands,
+    DNS diagnostic line, `SystemExit(1)` on failure so Railway restarts the container.
+  - New order: **bot starts first**, userbot sessions load afterwards in the background
+    (`_load_accounts_bg`) — the bot is reachable even if a session is slow/dead.
+  - New: `_bot_connection_watchdog()` pings `get_me()` every 60s (25s timeout);
+    3 failures in a row → exit(1) → Railway restarts.
+  - Blocking pymongo calls moved to `asyncio.to_thread` so the health server never stalls.
+  - Fixed `_ereply()` infinite recursion (`return await _ereply(...)` → `return await event.reply(...)`).
+    Before this fix every reply raised RecursionError, so the bot answered nothing.
+  - Startup log now shows each step: mongo, health, DNS, bot attempt, connected, ready.
 - ## 2026-12-31 — v1.3
 - Bottom reply keyboard (Telegram ReplyKeyboardMarkup, persistent + resize), same style as the reference screenshot, works in DM and groups:
   - Row: 🚀 HELP / MENU

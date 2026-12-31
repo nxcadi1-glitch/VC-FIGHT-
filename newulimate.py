@@ -245,7 +245,7 @@ async def _ereply(event, text, **kw):
             kw["buttons"] = _main_keyboard()
         except Exception:
             pass
-    return await _ereply(event, text, **kw)
+    return await event.reply(text, **kw)
 
 
 def _nav_key(raw):
@@ -1116,12 +1116,20 @@ class Account:
     async def start(self):
         if self.started:
             return
-        await self.user.start()
-        if not await self.user.is_user_authorized():
-            raise RuntimeError(f"account {self.name} not authorized")
-        self.me = await self.user.get_me()
+        # IMPORTANT: never call user.start() here — it prompts for phone on stdin
+        # when the session is expired, which hangs forever inside a container.
+        await asyncio.wait_for(self.user.connect(), timeout=45)
+        if not await asyncio.wait_for(self.user.is_user_authorized(), timeout=30):
+            try:
+                await self.user.disconnect()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"account {self.name} session is not authorized — login again with {PREFIX}login {self.name}"
+            )
+        self.me = await asyncio.wait_for(self.user.get_me(), timeout=30)
         self.call = PyTgCalls(self.user)
-        await self.call.start()
+        await asyncio.wait_for(self.call.start(), timeout=60)
         self.started = True
         print(f"🟢 account {self.name} connected (id={self.me.id})", flush=True)
 
@@ -3914,43 +3922,119 @@ async def _health_server():
         print(f"⚠️ health server failed: {type(e).__name__}: {e}", flush=True)
 
 
-async def main():
-    global bot, watchdog_task
+async def _bot_connection_watchdog():
+    """If the Telegram connection silently dies, exit so the platform restarts us."""
+    fails = 0
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if bot is None or not bot.is_connected():
+                raise ConnectionError("client not connected")
+            await asyncio.wait_for(bot.get_me(), timeout=25)
+            fails = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            fails += 1
+            print(f"⚠️ bot ping failed ({fails}/3): {type(e).__name__}: {e}", flush=True)
+            if fails >= 3:
+                print("💥 bot connection dead — exiting so Railway restarts it", flush=True)
+                raise SystemExit(1)
 
-    print("🚀 Starting TOXIC RELAY bot...", flush=True)
-    print(
-        f"🗄️ storage: {'MongoDB ' + MONGO_DB_NAME if _mongo_ok() else 'local JSON file'}"
-        f" · limit_bypass={'ON' if LIMIT_BYPASS else 'OFF'}"
-        f" · vol_max={FX_HARD_CAP:g}",
-        flush=True,
-    )
-    _sudo_load()
-    asyncio.create_task(_health_server())
 
-    data = _session_load()
+async def _load_accounts_bg():
+    """Load saved userbot sessions in the background (never blocks bot startup)."""
+    try:
+        data = await asyncio.to_thread(_session_load)
+    except Exception as e:
+        print(f"⚠️ session load failed: {type(e).__name__}: {e}", flush=True)
+        return
+    print(f"📦 sessions in storage: {len(data)}", flush=True)
     for name, session_str in data.items():
         if not session_str:
             continue
+        acc = None
         try:
+            print(f"▶️ loading account {name} ...", flush=True)
             acc = Account(name, session_str)
-            accounts[name] = acc
-            await acc.start()
+            await asyncio.wait_for(acc.start(), timeout=120)
             if not acc.handler_registered:
                 acc.call.on_update(
                     tg_filters.stream_frame(Direction.INCOMING, Device.MICROPHONE)
                 )(_make_frame_handler(acc))
                 acc.handler_registered = True
+            accounts[name] = acc
             print(f"✅ loaded account: {name}", flush=True)
         except Exception as e:
             print(f"⚠️ failed to load {name}: {type(e).__name__}: {e}", flush=True)
             accounts.pop(name, None)
+            if acc is not None:
+                try:
+                    await acc.stop()
+                except Exception:
+                    pass
+
+
+async def main():
+    global bot, watchdog_task
+
+    print("🚀 Starting TOXIC RELAY bot...", flush=True)
 
     try:
-        bot = TelegramClient(StringSession(), API_ID, API_HASH)
-        await bot.start(bot_token=BOT_TOKEN)
+        mongo_ok = await asyncio.to_thread(_mongo_ok)
     except Exception as e:
-        print(f"💥 bot start failed: {type(e).__name__}: {e}", flush=True)
-        return
+        mongo_ok = False
+        print(f"⚠️ mongo check failed: {type(e).__name__}: {e}", flush=True)
+    print(
+        f"🗄️ storage: {'MongoDB ' + MONGO_DB_NAME if mongo_ok else 'local JSON file'}"
+        f" · limit_bypass={'ON' if LIMIT_BYPASS else 'OFF'}"
+        f" · vol_max={FX_HARD_CAP:g}",
+        flush=True,
+    )
+
+    asyncio.create_task(_health_server())
+    await asyncio.sleep(0)   # let the health server bind before anything slow
+
+    try:
+        await asyncio.to_thread(_sudo_load)
+    except Exception as e:
+        print(f"⚠️ sudo load failed: {type(e).__name__}: {e}", flush=True)
+
+    # quick network diagnostic (so the log shows whether Telegram is reachable)
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo("api.telegram.org", 443), timeout=10
+        )
+        print(f"🌐 DNS api.telegram.org -> {len(infos)} addr", flush=True)
+    except Exception as e:
+        print(f"⚠️ DNS api.telegram.org failed: {type(e).__name__}: {e}", flush=True)
+
+    # ---- start the bot FIRST (userbot accounts load afterwards in background) ----
+    last_err = None
+    for attempt in range(1, 4):
+        b = None
+        try:
+            print(f"🤖 bot connect attempt {attempt}/3 ...", flush=True)
+            b = TelegramClient(StringSession(), API_ID, API_HASH)
+            await asyncio.wait_for(b.start(bot_token=BOT_TOKEN), timeout=60)
+            bot = b
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            print(f"💥 bot start attempt {attempt} failed: {type(e).__name__}: {e}", flush=True)
+            if b is not None:
+                try:
+                    await asyncio.wait_for(b.disconnect(), timeout=5)
+                except Exception:
+                    pass
+            await asyncio.sleep(3)
+
+    if last_err is not None:
+        print(f"💥 bot start failed: {type(last_err).__name__}: {last_err}", flush=True)
+        raise SystemExit(1)
+
+    print("✅ bot connected to Telegram", flush=True)
 
     try:
         from telethon.tl.functions.bots import SetBotCommandsRequest
@@ -3967,10 +4051,10 @@ async def main():
             ("login", "Login account: /login <name>"),
             ("cancel", "Cancel current step"),
         ]
-        await bot(SetBotCommandsRequest(
+        await asyncio.wait_for(bot(SetBotCommandsRequest(
             scope=BotCommandScopeDefault(), lang_code="",
             commands=[BotCommand(c, fstr(d)) for c, d in _cmds],
-        ))
+        )), timeout=20)
     except Exception as e:
         print(f"⚠️ set commands failed: {type(e).__name__}: {e}", flush=True)
 
@@ -4022,7 +4106,18 @@ async def main():
         pass
 
     print(f"🟢 Bot ready! Accounts: {len(accounts)}", flush=True)
-    await bot.run_until_disconnected()
+
+    # userbot sessions load in the background — the bot is already responsive
+    asyncio.create_task(_load_accounts_bg())
+    asyncio.create_task(_bot_connection_watchdog())
+
+    try:
+        await bot.run_until_disconnected()
+    except Exception as e:
+        print(f"💥 bot disconnected: {type(e).__name__}: {e}", flush=True)
+        raise SystemExit(1)
+    print("⚠️ bot run loop ended (disconnected)", flush=True)
+    raise SystemExit(1)
 
 
 if __name__ == "__main__":

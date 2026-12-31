@@ -96,3 +96,19 @@ Then send `/start` (or any command) in the group — the bottom keyboard appears
 
 - `/db` shows whether MongoDB is actually connected.
 - Environment variables are read from Railway Variables, `load_dotenv()` is only for local runs.
+
+## v1.4 — startup hang fix (2026-12-31)
+
+Symptom: Railway log stops right after `🚀 Starting TOXIC RELAY bot...` (no error, service stays "Active").
+
+Fixes:
+- `Account.start()` no longer calls `user.start()` (which waits for a phone number on stdin
+  when a stored session is invalid -> hangs forever in a container). It now connects,
+  checks `is_user_authorized()`, and raises a clear error if the session is dead.
+- The bot itself starts FIRST with a 60s timeout and 3 retries; userbot accounts are loaded
+  afterwards in the background.
+- `SetBotCommandsRequest` is wrapped in a 20s timeout (failure is non-fatal).
+- New `_bot_connection_watchdog()`: pings Telegram every 60s; after 3 failed pings it exits
+  with code 1 so Railway restarts the container.
+- Startup now logs every step: mongo, health server, DNS check, bot attempt, connected, ready.
+- Fixed `_ereply()` recursive call (was calling itself -> RecursionError on every reply).
