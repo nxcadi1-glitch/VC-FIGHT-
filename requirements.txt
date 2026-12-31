@@ -1,7 +1,8 @@
-kurigram
-py-tgcalls
-numpy
-scipy
-motor
-dnspython
-cryptography
+telethon>=1.36.0
+pytgcalls>=2.2.0
+numpy>=1.26.0
+python-dotenv>=1.0.0
+Pillow>=10.0.0
+pymongo>=4.6.0
+dnspython>=2.6.0
+tgcrypto>=1.2.5

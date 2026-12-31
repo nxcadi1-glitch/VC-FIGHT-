@@ -1,7 +1,20 @@
 FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
-ENV PYTHONUNBUFFERED=1 DATA_DIR=/data
+
 COPY requirements.txt .
-RUN pip install --no-cache-dir -U -r requirements.txt
-COPY fight_v8.py .
-CMD ["python", "fight_v8.py"]
+RUN pip install --upgrade pip setuptools wheel \
+    && pip install -r requirements.txt
+
+COPY . .
+
+CMD ["python", "newulimate.py"]
