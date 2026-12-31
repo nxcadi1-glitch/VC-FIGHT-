@@ -1,12 +1,20 @@
 """
-TOXIC RELAY — VOICE PRO  (v4.0)
-  * audio engine : Audio Studio (EQ / clarity -> denoise -> auto-loudness ->
-                   compressor -> volume -> drive -> echo -> reverb -> width -> limiter)
-  * UI           : inline buttons + bottom reply keyboard (no slash commands, except /start + /approve)
-  * access       : /approve <id | @user | reply> so approved users can use the bot
+TOXIC RELAY v3.0 — VOICE PRO  (merged bot, bottom-keyboard-only UI)
+
+Do bots ek ho gaye:
+  * ye bot  : bottom keyboard UI, MongoDB sessions, screenshare, startup guard
+  * v9 PRO  : clean + loud voice engine (EQ / auto-loudness / compressor / limiter)
+              aur per-account MUTE BYPASS
+              (speaker track · auto-unmute · relay via helper · account hide)
+
+Sab kuch NEECHE wale keyboard (reply keyboard) se chalta hai —
+  * koi inline button nahi
+  * koi slash command nahi
+  * voice engine = fight_v9 (PRO) ka hi code (Audio Studio: Voice/Tone/Effects + Presets)
 """
 import asyncio
 import io
+from typing import Dict, List, Optional
 import json
 import math
 import os
@@ -16,7 +24,6 @@ import subprocess
 import tempfile
 import logging
 import time
-from typing import Dict, List, Optional
 from array import array
 from collections import deque
 from pathlib import Path
@@ -35,7 +42,6 @@ except ImportError:          # engine still runs, just without EQ / clarity filt
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.tl.custom import Button
 
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as tg_filters
@@ -178,38 +184,51 @@ def fancy_html(text):
     return "".join(out)
 
 
-# ---- UI: bottom reply keyboard + inline button menus (NO slash commands) ----
-NAV_BUTTONS = [
-    [("🚀 HELP / MENU",)],
-    [("🟢 VC JOIN",), ("🔴 VC LEAVE",)],
-    [("🖥️ SCREEN SHARE",), ("🌓 SCREEN OFF",)],
-    [("🎵 MUSIC MODE",), ("⚔️ FIGHT MODE",)],
-    [("🔥 HOT MODE",), ("✨ CLEAR LOUD",)],
-    [("🔇 MUTE",), ("🔊 UNMUTE",)],
-    [("👤 ACCOUNTS",), ("📊 STATUS",)],
-    [("🎚️ VOICE ENGINE",)],
+# ---- UI: BOTTOM REPLY KEYBOARD ONLY (no inline buttons, no slash commands) ----
+# Har screen apna bottom keyboard bhejti hai. Inline button kahin nahi hai.
+
+def _nkey(text):
+    t = _de_fancy(text or "").lower()
+    return re.sub(r"[^a-z0-9]+", " ", t).strip()
+
+
+def _A(label, action="noop"):
+    return (label, action)
+
+
+MAIN_ROWS = [
+    [_A("🚀 HELP / MENU", "menu")],
+    [_A("🟢 VC JOIN", "vjoin"), _A("🔴 VC LEAVE", "vleave")],
+    [_A("🖥️ SCREEN SHARE", "screen"), _A("🌓 SCREEN OFF", "screenoff")],
+    [_A("🎵 MUSIC MODE", "mode:music"), _A("⚔️ FIGHT MODE", "mode:fight")],
+    [_A("🔥 HOT MODE", "mode:hot"), _A("✨ CLEAR LOUD", "mode:clear")],
+    [_A("🔇 MUTE", "mute"), _A("🔊 UNMUTE", "unmute")],
+    [_A("👤 ACCOUNTS", "accounts"), _A("📊 STATUS", "status")],
+    [_A("🎚️ VOICE ENGINE", "voice"), _A("🛡 MUTE BYPASS", "bp")],
 ]
 
-_NAV_MAP = {
-    "help menu": "help", "help": "help", "menu": "help", "start": "help",
-    "vc join": "vjoin", "join": "vjoin",
-    "vc leave": "vleave", "leave": "vleave",
-    "screen share": "screen",
-    "screen off": "screenoff",
-    "music mode": "music", "music": "music",
-    "fight mode": "fight", "fight": "fight",
-    "hot mode": "hot", "hot": "hot",
-    "clear loud": "clear", "clear": "clear",
-    "mute": "mute",
-    "unmute": "unmute",
+# bina-emoji labels ka fallback (agar user type kare)
+_NAV_FALLBACK = {
+    "vc join": "vjoin", "join": "vjoin", "vc leave": "vleave", "leave": "vleave",
+    "screen share": "screen", "screen off": "screenoff",
+    "music": "mode:music", "music mode": "mode:music",
+    "fight": "mode:fight", "fight mode": "mode:fight",
+    "hot": "mode:hot", "hot mode": "mode:hot",
+    "clear": "mode:clear", "clear loud": "mode:clear",
+    "mute": "mute", "unmute": "unmute",
     "accounts": "accounts",
     "status": "status",
-    "voice engine": "voice", "voice": "voice",
-    "control panel": "voice", "panel": "voice", "control": "voice",
+    "voice engine": "voice", "voice": "voice", "panel": "voice", "control panel": "voice",
+    "mute bypass": "bp", "bypass": "bp",
+    "help": "menu", "help menu": "menu", "menu": "menu", "start": "menu",
 }
 
-# (chat_id, user_id) -> {"kind": "vjoin"|"addname"|"addphone"|"addotp"|"add2fa", ...}
+# (chat_id, user_id) -> {"kind": "vjoin"|"addname"|"addphone"|"addotp"|"add2fa"|"vset", ...}
 ui_pending = {}
+# (chat_id, user_id) -> {normalized label: action}  (abhi wala bottom keyboard)
+ui_keymap = {}
+# (chat_id, user_id) -> last panel message (purana panel delete karne ke liye)
+ui_prev_panel = {}
 
 
 def _kb_button(label):
@@ -224,49 +243,76 @@ def _kb_button(label):
             return None
 
 
-def _main_keyboard():
+def _rows_markup(rows):
+    """rows: [[(label, action), ...], ...] -> (ReplyKeyboardMarkup, {label_key: action})"""
     from telethon.tl import types as _tl
-    rows = []
-    for row in NAV_BUTTONS:
+    kb_rows, amap = [], {}
+    for row in rows or []:
         btns = []
-        for (label,) in row:
+        for item in row:
+            label, action = item if isinstance(item, tuple) else (item, "noop")
             b = _kb_button(label)
-            if b is not None:
-                btns.append(b)
+            if b is None:
+                continue
+            btns.append(b)
+            amap[_nkey(label)] = action
         if btns:
-            rows.append(_tl.KeyboardButtonRow(btns))
+            kb_rows.append(_tl.KeyboardButtonRow(btns))
     try:
-        return _tl.ReplyKeyboardMarkup(
-            rows=rows, resize=True, single_use=False, selective=False, persistent=True
+        kb = _tl.ReplyKeyboardMarkup(
+            rows=kb_rows, resize=True, single_use=False, selective=False, persistent=True
         )
     except TypeError:
-        return _tl.ReplyKeyboardMarkup(
-            rows=rows, resize=True, single_use=False, selective=False
+        kb = _tl.ReplyKeyboardMarkup(
+            rows=kb_rows, resize=True, single_use=False, selective=False
         )
+    return kb, amap
 
 
-async def _ereply(event, text, **kw):
-    """Reply with fancy font + bottom keyboard attached (unless inline buttons are used)."""
+def _main_keyboard():
+    return _rows_markup(MAIN_ROWS)[0]
+
+
+def _ukey(event):
+    return (getattr(event, "chat_id", None), getattr(event, "sender_id", None))
+
+
+async def _ereply(event, text, rows=None, **kw):
+    """Reply with fancy font + bottom keyboard attached (main keyboard by default)."""
     try:
         text = fancy_html(text)
     except Exception:
         pass
-    if "buttons" not in kw:
-        try:
-            kw["buttons"] = _main_keyboard()
-        except Exception:
-            pass
+    try:
+        kb, amap = _rows_markup(MAIN_ROWS if rows is None else rows)
+        if amap:
+            ui_keymap[_ukey(event)] = amap
+        kw["buttons"] = kb
+    except Exception:
+        pass
+    kw.setdefault("parse_mode", "html")
     return await event.reply(text, **kw)
 
 
-def _nav_key(raw):
-    t = _de_fancy(raw or "").lower()
-    t = re.sub(r"[^a-z0-9]+", " ", t).strip()
-    return _NAV_MAP.get(t)
+async def ui_show(event, text, rows=None):
+    """Ek screen bhejo + bottom keyboard lagao; purana panel hata do."""
+    msg = await _ereply(event, text, rows=rows)
+    key = _ukey(event)
+    prev = ui_prev_panel.get(key)
+    if prev is not None and prev is not msg:
+        try:
+            await prev.delete()
+        except Exception:
+            pass
+    try:
+        ui_prev_panel[key] = msg
+    except Exception:
+        pass
+    return msg
 
 
 def _apply_preset(kind):
-    """MUSIC / FIGHT / HOT / CLEAR button -> voice preset (Audio Studio)."""
+    """Keyboard mode buttons (MUSIC / FIGHT / HOT / CLEAR) -> voice preset."""
     global voice_mode
     voice_mode = kind if kind in MODE_PRESET else "normal"
     apply_voice_preset(MODE_PRESET.get(kind, "max"))
@@ -274,38 +320,22 @@ def _apply_preset(kind):
 
 
 # ============================================================
-# BUTTON UI — main menu / accounts / login / controls
+# SCREEN TEXTS + KEYBOARD ROWS
 # ============================================================
-
-def _btn(label, data):
-    return Button.inline(fstr(label), data.encode())
-
-
-def _cancel_row(data="ui:cancel"):
-    return [_btn("❌ CANCEL", data)]
-
 
 def _ui_main_text():
     relays = sum(len(t) for acc in accounts.values() for t in acc.relay_targets.values())
+    vc = voice_cfg
     return (
         "🎙️ <b>TOXIC RELAY — VOICE PRO</b>\n\n"
         f"👤 Accounts: <b>{len(accounts)}</b>   🎧 Relays: <b>{relays}</b>\n"
-        f"🎵 Mode: <b>{voice_mode.upper()}</b> · Preset: <b>{voice_preset}</b>\n"
-        f"🔊 Loudness: <b>{voice_cfg['volume']}%</b>   🎙 Clarity: <b>{voice_cfg['clarity']} dB</b>\n\n"
-        "🎚 VOICE ENGINE se awaaz fine-tune karo. Sab kuch buttons se hota hai."
+        f"🎵 Mode: <b>{voice_mode.upper()}</b>   🔊 Loudness: <b>{vc['volume']}%</b>"
+        f"   🤖 Auto-Loud: <b>{vc['agc']}/5</b>\n\n"
+        "Neeche ke buttons se sab kuch control hota hai — koi command type karne ki zaroorat nahi.\n\n"
+        "🎚 <b>VOICE ENGINE</b> — awaaz ki clarity aur loudness.\n"
+        "🛡 <b>MUTE BYPASS</b> — group mute kare to bhi awaaz chalti rahegi."
     )
 
-
-def _ui_main_kb():
-    return [
-        [_btn("🎙️ VC JOIN", "ui:vjoin"), _btn("🔴 VC LEAVE", "ui:vleave")],
-        [_btn("🖥️ SCREEN SHARE", "ui:screen"), _btn("🌓 SCREEN OFF", "ui:screenoff")],
-        [_btn("🎵 MUSIC", "ui:mode:music"), _btn("⚔️ FIGHT", "ui:mode:fight")],
-        [_btn("🔥 HOT", "ui:mode:hot"), _btn("✨ CLEAR", "ui:mode:clear")],
-        [_btn("🔇 MUTE", "ui:mute"), _btn("🔊 UNMUTE", "ui:unmute")],
-        [_btn("👤 ACCOUNTS", "ui:accounts"), _btn("🎚️ VOICE ENGINE", "ui:voice")],
-        [_btn("📊 STATUS", "ui:status"), _btn("🔄 REFRESH", "ui:menu")],
-    ]
 
 
 def _ui_status_text():
@@ -313,14 +343,19 @@ def _ui_status_text():
     for name, acc in accounts.items():
         st = "🟢" if acc.started else "🔴"
         nrel = sum(len(t) for t in acc.relay_targets.values())
-        lines.append(f"{st} <code>{name}</code> · relays {nrel} {'🔇' if acc.is_muted else '🔊'}")
+        lines.append(
+            f"{st} <code>{name}</code> · relays {nrel} "
+            f"{'🔇 paused' if acc.is_muted else '🔊 on'} · 🛡 {acc.bypass_label()}"
+        )
+    vc = voice_cfg
     lines.append("")
-    lines.append(f"🎵 Mode: <b>{voice_mode.upper()}</b> · Preset: <b>{voice_preset}</b>")
-    lines.append(f"🔊 Loudness: <b>{voice_cfg['volume']}%</b> · 🎙 Clarity: <b>{voice_cfg['clarity']} dB</b>")
-    lines.append(f"🤖 Auto Loudness: <b>{voice_cfg['agc']}</b> · 📈 Compressor: <b>{voice_cfg['compress']}</b>")
-    lines.append(f"🛡 Limiter: <b>{'ON' if voice_cfg.get('limiter', True) else 'OFF'}</b>"
-                 f" · 🧠 DSP: <b>{'full' if SCIPY_OK else 'basic'}</b>")
-    lines.append(f"👑 SUDO: <b>{len(sudo_users)}</b> · ✅ Approved: <b>{len(approved_users)}</b>")
+    lines.append(f"🎵 Mode: <b>{voice_mode}</b> · Preset: <b>{voice_preset}</b>")
+    lines.append(f"🔊 Loudness: <b>{vc['volume']}%</b> · 🤖 Auto-Loud: <b>{vc['agc']}/5</b> · "
+                 f"🎙 Clarity: <b>{vc['clarity']} dB</b>")
+    lines.append(f"📈 Compressor: <b>{vc['compress']}</b> · 🛡 Limiter: "
+                 f"<b>{'ON' if vc.get('limiter') else 'OFF'}</b> · "
+                 f"🧠 DSP: <b>{'full (scipy)' if SCIPY_OK else 'basic'}</b>")
+    lines.append(f"👑 SUDO users: <b>{len(sudo_users)}</b>")
     return "\n".join(lines)
 
 
@@ -345,13 +380,14 @@ def _ui_accounts_text():
     return "\n".join(lines)
 
 
-def _ui_accounts_kb():
+def _accounts_rows():
     rows = []
     for name, acc in accounts.items():
         st = "🟢" if acc.started else "🔴"
-        rows.append([_btn(f"{st} {name}", f"ui:acc:{name}")])
-    rows.append([_btn("➕ ADD ACCOUNT", "ui:acc_add")])
-    rows.append([_btn("🔄 REFRESH", "ui:accounts"), _btn("⬅️ MENU", "ui:menu")])
+        rows.append([_A(f"{st} {name}", f"acc:{name}")])
+    rows.append([_A("➕ ADD ACCOUNT", "acc_add")])
+    rows.append([_A("🛡 MUTE BYPASS", "bp")])
+    rows.append([_A("🔄 REFRESH", "accounts"), _A("⬅️ MENU", "menu")])
     return rows
 
 
@@ -367,52 +403,110 @@ def _ui_account_text(name):
         f"Status: <b>{st}</b>\n"
         f"User ID: <code>{uid}</code>\n"
         f"Relays: <b>{nrel}</b>\n"
-        f"Audio: <b>{'🔇 muted' if acc.is_muted else '🔊 unmuted'}</b>"
+        f"Audio: <b>{'🔇 paused' if acc.is_muted else '🔊 on'}</b>\n"
+        f"🛡 Mute Bypass: <b>{acc.bypass_label()}</b>"
     )
 
 
-def _ui_account_kb(name):
+def _account_rows(name):
     return [
-        [_btn("🎙️ VC JOIN", f"ui:vjoin:{name}"), _btn("🖥️ SCREEN SHARE", f"ui:screen:{name}")],
-        [_btn("🔊 TOGGLE MUTE", f"ui:mtoggle:{name}")],
-        [_btn("🚪 LOGOUT", f"ui:logout:{name}")],
-        [_btn("⬅️ ACCOUNTS", "ui:accounts")],
+        [_A("🎙️ VC JOIN", f"vjoin:{name}"), _A("🖥️ SCREEN SHARE", f"screen:{name}")],
+        [_A("🛡 MUTE BYPASS", f"bp:{name}"), _A("🔊 TOGGLE MUTE", f"mtoggle:{name}")],
+        [_A("🚪 LOGOUT", f"logout:{name}")],
+        [_A("⬅️ ACCOUNTS", "accounts")],
     ]
 
 
+# ---- 🛡 MUTE BYPASS screens (per account) ----
+
+def _bp_text(acc):
+    h = acc.helper_acc()
+    if h is not None:
+        relay_txt = f"🔁 <b>{h.name}</b> (online)"
+    elif acc.helper:
+        relay_txt = f"🔁 <b>{acc.helper}</b> (offline)"
+    else:
+        relay_txt = "🚫 off"
+    muted_txt = "🚫 <b>muted by group</b>" if acc.server_muted else "✅ not muted"
+    return (
+        f"🛡 <b>MUTE BYPASS</b> · <code>{acc.name}</code>\n\n"
+        f"📶 Group mute: {muted_txt}\n"
+        f"🕵️ Account hide: <b>{'ON' if acc.hide else 'OFF'}</b>\n"
+        f"🔀 Speaker track: <b>{'ON' if acc.bypass else 'OFF'}</b>\n"
+        f"🛡 Auto-Unmute: <b>{'ON' if acc.guard else 'OFF'}</b>  (hits: {acc.guard_hits})\n"
+        f"🔁 Relay via: {relay_txt}\n"
+        f"📤 Frames sent through bypass: <b>{acc.bypass_frames}</b>\n\n"
+        "🕵️ <b>Account hide</b> — target group me account <b>anonymous admin</b> ban jata hai, "
+        "naam ki jagah GROUP dikhta hai. Account ko us group me admin hona chahiye.\n"
+        "🔀 <b>Speaker track</b> — audio SPEAKER (screen-share) track se jata hai, "
+        "group ka mic-mute is par lagta hi nahi.\n"
+        "🛡 <b>Auto-Unmute</b> — group mute kare to khud ko wapas unmute kar leta hai "
+        "(Manage Video Chats right chahiye).\n"
+        "🔁 <b>Relay via</b> — is account ki audio kisi doosre account (helper) se nikalti hai. "
+        "Helper ko target group me member hona chahiye."
+    )
+
+
+def _bp_rows(acc):
+    h = acc.helper_acc()
+    rows = [
+        [_A(f"🕵️ Account hide: {'ON' if acc.hide else 'OFF'}", f"bpt:{acc.name}:hide")],
+        [_A(f"🔀 Speaker track: {'ON' if acc.bypass else 'OFF'}", f"bpt:{acc.name}:speaker")],
+        [_A(f"🛡 Auto-Unmute: {'ON' if acc.guard else 'OFF'}", f"bpt:{acc.name}:guard")],
+        [_A(f"🔁 Relay via: {h.name if h else 'off'}", f"bpt:{acc.name}:helper")],
+    ]
+    if acc.hide:
+        rows.append([_A("🕵️ Apply hide now", f"bpa:{acc.name}")])
+    rows.append([_A("⬅️ BACK", f"acc:{acc.name}"), _A("⬅️ MENU", "menu")])
+    return rows
+
+
+def _bp_pick_rows():
+    rows = []
+    for name, acc in accounts.items():
+        mark = "🛡" if (acc.bypass or acc.guard or acc.helper or acc.hide) else "•"
+        rows.append([_A(f"{mark} {name}", f"bp:{name}")])
+    rows.append([_A("⬅️ MENU", "menu")])
+    return rows
+
+
 async def _ui_prompt_vjoin(event, name):
-    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "vjoin", "acc": name}
+    ui_pending[_ukey(event)] = {"kind": "vjoin", "acc": name}
     await _ereply(
         event,
         "🎙️ <b>VC JOIN</b>\n\n"
         f"Account: <code>{name}</code>\n"
         f"Source chat: <code>{event.chat_id}</code>\n\n"
         "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)",
-        buttons=[_cancel_row()],
-        parse_mode="html",
+        rows=[[_A("❌ CANCEL", "cancel")]],
     )
 
 
-async def _ui_vjoin_start(event):
-    if not accounts:
-        await _ereply(
-            event,
-            "📭 Koi account login nahi hai.\nPehle ➕ ADD ACCOUNT dabao.",
-            buttons=[[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]],
-            parse_mode="html",
-        )
-        return
-    if len(accounts) == 1:
-        name = next(iter(accounts))
-        acc = accounts[name]
-        if not acc.started:
-            await _ereply(event, f"❌ account <code>{name}</code> offline hai", parse_mode="html")
+async def _ui_vjoin_flow(event, name=""):
+    if name:
+        acc = _account_by_name(name)
+        if not acc or not acc.started:
+            await ui_show(event, "❌ account available nahi hai")
             return
         await _ui_prompt_vjoin(event, name)
         return
-    rows = [[_btn(name, f"ui:vjoin:{name}")] for name in accounts]
-    rows.append([_btn("⬅️ MENU", "ui:menu")])
-    await _ereply(event, "🎙️ <b>VC JOIN</b>\n\nAccount choose karo:", buttons=rows, parse_mode="html")
+    if not accounts:
+        await ui_show(
+            event,
+            "📭 Koi account login nahi hai.\nPehle ➕ ADD ACCOUNT dabao.",
+            [[_A("➕ ADD ACCOUNT", "acc_add"), _A("⬅️ MENU", "menu")]],
+        )
+        return
+    if len(accounts) == 1:
+        only = next(iter(accounts))
+        if not accounts[only].started:
+            await ui_show(event, f"❌ account <code>{only}</code> offline hai")
+            return
+        await _ui_prompt_vjoin(event, only)
+        return
+    rows = [[_A(n, f"vjoin:{n}")] for n in accounts]
+    rows.append([_A("⬅️ MENU", "menu")])
+    await ui_show(event, "🎙️ <b>VC JOIN</b>\n\nAccount choose karo:", rows)
 
 
 async def _ui_vleave(chat_id):
@@ -441,84 +535,90 @@ async def _ui_screen_off(chat_id):
         return False, f"{type(e).__name__}: {e}"
 
 
-async def _ui_screen_start_flow(event):
+async def _ui_screen_flow(event, name=""):
+    if name:
+        acc = _account_by_name(name)
+        if not acc or not acc.started:
+            await ui_show(event, "❌ account available nahi hai")
+            return
+        ok, err = await _ui_screen_start(event.chat_id, acc)
+        await ui_show(
+            event,
+            "🖥️ <b>SCREEN SHARE</b>\n\n"
+            f"Account: <code>{name}</code>\n"
+            + ("✅ Started" if ok else f"❌ Failed: {err}"),
+        )
+        return
     if not accounts:
-        await _ereply(
+        await ui_show(
             event,
             "📭 Koi account login nahi hai.\nPehle ➕ ADD ACCOUNT dabao.",
-            buttons=[[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]],
-            parse_mode="html",
+            [[_A("➕ ADD ACCOUNT", "acc_add"), _A("⬅️ MENU", "menu")]],
         )
         return
     if len(accounts) == 1:
-        name = next(iter(accounts))
-        acc = accounts[name]
+        only = next(iter(accounts))
+        acc = accounts[only]
         if not acc.started:
-            await _ereply(event, f"❌ account <code>{name}</code> offline hai", parse_mode="html")
+            await ui_show(event, f"❌ account <code>{only}</code> offline hai")
             return
         ok, err = await _ui_screen_start(event.chat_id, acc)
-        await _ereply(
+        await ui_show(
             event,
             ("🖥️ <b>SCREEN SHARE ON</b>" if ok else f"❌ screen share failed: {err}"),
-            buttons=_ui_main_kb(),
-            parse_mode="html",
         )
         return
-    rows = [[_btn(name, f"ui:screen:{name}")] for name in accounts]
-    rows.append([_btn("⬅️ MENU", "ui:menu")])
-    await _ereply(event, "🖥️ <b>SCREEN SHARE</b>\n\nAccount choose karo:", buttons=rows, parse_mode="html")
+    rows = [[_A(n, f"screen:{n}")] for n in accounts]
+    rows.append([_A("⬅️ MENU", "menu")])
+    await ui_show(event, "🖥️ <b>SCREEN SHARE</b>\n\nAccount choose karo:", rows)
 
 
 # ---- account add (button flow: name -> phone -> code -> 2FA) ----
 
 async def _ui_add_prompt_name(event):
-    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "addname"}
+    ui_pending[_ukey(event)] = {"kind": "addname"}
     await _ereply(
         event,
         "➕ <b>ADD ACCOUNT</b>\n\n"
         "<b>Step 1/4</b> — Account ka naam bhejo\n"
         "Sirf a-z, 0-9, _ , - · 2 se 32 characters\n\n"
         "Example: <code>acc1</code>",
-        buttons=[_cancel_row()],
-        parse_mode="html",
+        rows=[[_A("❌ CANCEL", "cancel")]],
     )
 
 
 async def _ui_add_prompt_phone(event, name):
-    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "addphone", "name": name}
+    ui_pending[_ukey(event)] = {"kind": "addphone", "name": name}
     await _ereply(
         event,
         f"➕ <b>ADD ACCOUNT — {name}</b>\n\n"
         "<b>Step 2/4</b> — 📞 Phone number bhejo\n"
         "Country code ke saath, bina space\n\n"
         "Example: <code>+91XXXXXXXXXX</code>",
-        buttons=[_cancel_row()],
-        parse_mode="html",
+        rows=[[_A("❌ CANCEL", "cancel")]],
     )
 
 
 async def _ui_add_prompt_otp(event, name, phone):
-    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "addotp", "name": name}
+    ui_pending[_ukey(event)] = {"kind": "addotp", "name": name}
     await _ereply(
         event,
         f"➕ <b>ADD ACCOUNT — {name}</b>\n\n"
         "<b>Step 3/4</b> — 🔐 Code bhejo\n"
         f"Telegram ne <code>{phone}</code> pe code bheja hai (5 digits)\n\n"
         "Example: <code>12345</code>",
-        buttons=[_cancel_row()],
-        parse_mode="html",
+        rows=[[_A("❌ CANCEL", "cancel")]],
     )
 
 
 async def _ui_add_prompt_2fa(event, name):
-    ui_pending[(event.chat_id, event.sender_id)] = {"kind": "add2fa", "name": name}
+    ui_pending[_ukey(event)] = {"kind": "add2fa", "name": name}
     await _ereply(
         event,
         f"➕ <b>ADD ACCOUNT — {name}</b>\n\n"
         "<b>Step 4/4</b> — 🔐 2FA password bhejo\n"
         "Ye aapke Telegram account ka 2-step password hai (code nahi).",
-        buttons=[_cancel_row()],
-        parse_mode="html",
+        rows=[[_A("❌ CANCEL", "cancel")]],
     )
 
 
@@ -537,75 +637,66 @@ def _ui_clear_pending(key):
     return st
 
 
-# ---- callback handler for every "ui:" button ----
+# ---- ek hi jagah jahan har bottom-keyboard action aata hai ----
 
-async def ui_callback(event, raw):
-    parts = raw.split(":")
-    act = parts[1] if len(parts) > 1 else ""
-    arg = ":".join(parts[2:]) if len(parts) > 2 else ""
-    cid = event.chat_id or (event.message.chat_id if event.message else None)
+async def ui_dispatch(event, action):
+    parts = (action or "").split(":")
+    act = parts[0] if parts else ""
+    arg = ":".join(parts[1:]) if len(parts) > 1 else ""
+    cid = event.chat_id
     uid = event.sender_id
     key = (cid, uid)
 
-    async def show(text, kb, toast=None):
-        try:
-            await event.edit(fancy_html(text), buttons=kb, parse_mode="html")
-        except Exception:
-            pass
-        try:
-            await event.answer(fstr(toast) if toast else "")
-        except Exception:
-            pass
-
-    if act == "noop":
-        await event.answer()
+    if act in ("", "noop"):
         return
 
     if act == "menu":
-        ui_pending.pop(key, None)
-        await show(_ui_main_text(), _ui_main_kb())
+        _ui_clear_pending(key)
+        await ui_show(event, _ui_main_text())
         return
 
     if act == "cancel":
         _ui_clear_pending(key)
-        await show("❌ cancelled\n\n" + _ui_main_text(), _ui_main_kb(), toast="cancelled")
+        await ui_show(event, "❌ cancelled\n\n" + _ui_main_text())
         return
 
     if act == "status":
-        await show(
-            _ui_status_text(),
-            [[_btn("🔄 REFRESH", "ui:status"), _btn("⬅️ MENU", "ui:menu")]],
-        )
+        await ui_show(event, _ui_status_text(),
+                       [[_A("🔄 REFRESH", "status"), _A("⬅️ MENU", "menu")]])
         return
 
     if act == "accounts":
-        await show(_ui_accounts_text(), _ui_accounts_kb())
+        await ui_show(event, _ui_accounts_text(), _accounts_rows())
         return
 
     if act == "acc":
-        name = arg
-        if not _account_by_name(name):
-            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="account not found")
+        if not _account_by_name(arg):
+            await ui_show(event, _ui_accounts_text(), _accounts_rows())
             return
-        await show(_ui_account_text(name), _ui_account_kb(name))
+        await ui_show(event, _ui_account_text(arg), _account_rows(arg))
         return
 
     if act == "acc_add":
-        await show(
-            "➕ <b>ADD ACCOUNT</b>\n\n"
-            "<b>Step 1/4</b> — Account ka naam bhejo\n"
-            "Sirf a-z, 0-9, _ , - · 2 se 32 characters\n\n"
-            "Example: <code>acc1</code>",
-            [_cancel_row()],
-        )
-        ui_pending[key] = {"kind": "addname"}
+        await _ui_add_prompt_name(event)
         return
 
     if act == "logout":
+        if not _account_by_name(arg):
+            await ui_show(event, _ui_accounts_text(), _accounts_rows())
+            return
+        await ui_show(
+            event,
+            f"🚪 <b>LOGOUT</b>\n\n<code>{arg}</code> ko logout karna hai?\n"
+            "Session delete ho jayega — dobara add karna padega.",
+            [[_A("✅ YES, LOGOUT", f"logout_yes:{arg}")], [_A("❌ NO", f"acc:{arg}")]],
+        )
+        return
+
+    if act == "logout_yes":
         name = arg
         acc = accounts.pop(name, None)
         if not acc:
-            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="not found")
+            await ui_show(event, _ui_accounts_text(), _accounts_rows())
             return
         try:
             await acc.relay_off_all()
@@ -618,107 +709,37 @@ async def ui_callback(event, raw):
         data = _session_load()
         data.pop(name, None)
         _session_save(data)
-        await show(f"✅ <code>{name}</code> logged out\n\n" + _ui_accounts_text(),
-                   _ui_accounts_kb(), toast="logged out")
+        await ui_show(event, f"✅ <code>{name}</code> logged out\n\n" + _ui_accounts_text(),
+                      _accounts_rows())
         return
 
     if act == "mtoggle":
-        name = arg
-        acc = _account_by_name(name)
+        acc = _account_by_name(arg)
         if not acc:
-            await show(_ui_accounts_text(), _ui_accounts_kb(), toast="not found")
+            await ui_show(event, _ui_accounts_text(), _accounts_rows())
             return
         acc.is_muted = not acc.is_muted
-        await show(_ui_account_text(name), _ui_account_kb(name),
-                   toast=f"{'muted' if acc.is_muted else 'unmuted'}")
+        await ui_show(event, _ui_account_text(arg), _account_rows(arg))
         return
 
     if act == "vjoin":
-        if arg:
-            acc = _account_by_name(arg)
-            if not acc or not acc.started:
-                await show("❌ account available nahi hai", _ui_main_kb(), toast="not available")
-                return
-            ui_pending[key] = {"kind": "vjoin", "acc": arg}
-            await show(
-                "🎙️ <b>VC JOIN</b>\n\n"
-                f"Account: <code>{arg}</code>\n"
-                f"Source chat: <code>{cid}</code>\n\n"
-                "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)",
-                [_cancel_row()],
-            )
-            return
-        if not accounts:
-            await show("📭 Koi account login nahi hai.\n\n➕ ADD ACCOUNT dabao.",
-                       [[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]])
-            return
-        if len(accounts) == 1:
-            name = next(iter(accounts))
-            if not accounts[name].started:
-                await show(f"❌ account <code>{name}</code> offline hai", _ui_main_kb())
-                return
-            ui_pending[key] = {"kind": "vjoin", "acc": name}
-            await show(
-                "🎙️ <b>VC JOIN</b>\n\n"
-                f"Account: <code>{name}</code>\n"
-                f"Source chat: <code>{cid}</code>\n\n"
-                "🎯 Target chat ka ID bhejo (e.g. <code>-1001234567890</code>)",
-                [_cancel_row()],
-            )
-            return
-        rows = [[_btn(name, f"ui:vjoin:{name}")] for name in accounts]
-        rows.append([_btn("⬅️ MENU", "ui:menu")])
-        await show("🎙️ <b>VC JOIN</b>\n\nAccount choose karo:", rows)
+        await _ui_vjoin_flow(event, arg)
         return
 
     if act == "vleave":
         txt = await _ui_vleave(cid)
-        await show(txt, _ui_main_kb(), toast="left")
+        await ui_show(event, txt)
         return
 
     if act == "screen":
-        if arg:
-            acc = _account_by_name(arg)
-            if not acc or not acc.started:
-                await show("❌ account available nahi hai", _ui_main_kb(), toast="not available")
-                return
-            ok, err = await _ui_screen_start(cid, acc)
-            await show(
-                "🖥️ <b>SCREEN SHARE</b>\n\n"
-                f"Account: <code>{arg}</code>\n"
-                + ("✅ Started" if ok else f"❌ Failed: {err}"),
-                _ui_main_kb(),
-                toast="started" if ok else "failed",
-            )
-            return
-        if not accounts:
-            await show("📭 Koi account login nahi hai.\n\n➕ ADD ACCOUNT dabao.",
-                       [[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]])
-            return
-        if len(accounts) == 1:
-            name = next(iter(accounts))
-            acc = accounts[name]
-            if not acc.started:
-                await show(f"❌ account <code>{name}</code> offline hai", _ui_main_kb())
-                return
-            ok, err = await _ui_screen_start(cid, acc)
-            await show(
-                ("🖥️ <b>SCREEN SHARE ON</b>" if ok else f"❌ screen share failed: {err}"),
-                _ui_main_kb(),
-                toast="started" if ok else "failed",
-            )
-            return
-        rows = [[_btn(name, f"ui:screen:{name}")] for name in accounts]
-        rows.append([_btn("⬅️ MENU", "ui:menu")])
-        await show("🖥️ <b>SCREEN SHARE</b>\n\nAccount choose karo:", rows)
+        await _ui_screen_flow(event, arg)
         return
 
     if act == "screenoff":
         ok, err = await _ui_screen_off(cid)
-        await show(
+        await ui_show(
+            event,
             ("🛑 <b>SCREEN SHARE OFF</b>" if ok else "ℹ️ screen share chal raha hi nahi tha"),
-            _ui_main_kb(),
-            toast="stopped" if ok else "not running",
         )
         return
 
@@ -726,91 +747,136 @@ async def ui_callback(event, raw):
         kind = arg if arg in ("music", "fight", "hot", "clear") else "hot"
         _apply_preset(kind)
         label = {
-            "music": "🎵 MUSIC MODE — Bass Voice preset",
-            "fight": "⚔️ FIGHT MODE — Extreme Voice preset",
-            "hot": "🔥 HOT MODE — MAX VOICE preset",
-            "clear": "✨ CLEAR LOUD — Clear Voice preset",
-        }[kind]
-        await show(label + "\n\n" + _ui_main_text(), _ui_main_kb(), toast=kind)
+            "music": "🎵 <b>MUSIC MODE — Bass Boost preset</b>",
+            "fight": "⚔️ <b>FIGHT MODE — Extreme preset</b>",
+            "hot": "🔥 <b>HOT MODE — MAX VOICE preset</b>",
+            "clear": "✨ <b>CLEAR LOUD — Clear Voice preset</b>",
+        }[kind] + "\n\n🎚 VOICE ENGINE button se fine-tune kar sakte ho."
+        await ui_show(event, label)
         return
 
     if act == "mute":
         for a in accounts.values():
             a.is_muted = True
-        await show(f"🔇 all muted ({len(accounts)}) — audio continues\n\n" + _ui_main_text(),
-                   _ui_main_kb(), toast="muted")
+        await ui_show(event, f"🔇 all muted ({len(accounts)}) — audio continues\n\n" + _ui_main_text())
         return
 
     if act == "unmute":
         for a in accounts.values():
             a.is_muted = False
-        await show(f"🔊 all unmuted ({len(accounts)})\n\n" + _ui_main_text(),
-                   _ui_main_kb(), toast="unmuted")
+        await ui_show(event, f"🔊 all unmuted ({len(accounts)})\n\n" + _ui_main_text())
         return
 
-    if act == "voice":
-        await show(_voice_panel_text("voice"), _voice_kb("voice"))
-        return
-
-    if act == "vpage":
+    if act in ("voice", "vp"):
         page = arg if arg in VOICE_PAGES else "voice"
-        await show(_voice_panel_text(page), _voice_kb(page))
+        await ui_show(event, _voice_panel_text(page), _voice_rows(page))
         return
 
     if act == "vparam":
-        if arg not in VOICE_LIMITS:
-            await event.answer()
-            return
-        await show(_voice_param_text(arg), _voice_param_kb(arg))
+        if arg in VOICE_LIMITS:
+            await ui_show(event, _vparam_text(arg), _vparam_rows(arg))
+        else:
+            await ui_show(event, _voice_panel_text("voice"), _voice_rows("voice"))
         return
 
     if act == "vadj":
+        pname = ""
         try:
-            vkey, vdelta = arg.rsplit(":", 1)
-            vdelta = int(vdelta)
+            pname, delta = arg.split(":", 1)
+            if pname in VOICE_LIMITS:
+                vadj(pname, delta)
         except Exception:
-            await event.answer()
-            return
-        if vkey not in VOICE_LIMITS:
-            await event.answer()
-            return
-        new = vadj(vkey, vdelta)
-        _lo, _hi, _st, unit, label = VOICE_LIMITS[vkey]
-        await show(_voice_param_text(vkey), _voice_param_kb(vkey),
-                   toast=f"{label} = {new}{unit}")
-        return
-
-    if act == "vlim":
-        voice_cfg["limiter"] = not bool(voice_cfg.get("limiter", True))
-        _save_voice()
-        await show(_voice_panel_text("voice"), _voice_kb("voice"),
-                   toast=f"limiter {'ON' if voice_cfg['limiter'] else 'OFF'}")
-        return
-
-    if act == "vpresets":
-        await show(_voice_presets_text(), _voice_presets_kb())
-        return
-
-    if act == "vpr":
-        if arg not in VOICE_PRESETS:
-            await event.answer()
-            return
-        apply_voice_preset(arg)
-        await show(_voice_panel_text("voice"), _voice_kb("voice"), toast=f"preset: {arg}")
+            pname = ""
+        if pname in VOICE_LIMITS:
+            await ui_show(event, _vparam_text(pname), _vparam_rows(pname))
+        else:
+            await ui_show(event, _voice_panel_text("voice"), _voice_rows("voice"))
         return
 
     if act == "vset":
-        if arg not in VOICE_LIMITS:
-            await event.answer()
-            return
-        ui_pending[key] = {"kind": "vset", "key": arg}
-        await show(_voice_param_text(arg) + "\n\n✏️ Naya number bhejo:", [_cancel_row()])
+        if arg in VOICE_LIMITS:
+            lo, hi, step, unit, label = VOICE_LIMITS[arg]
+            ui_pending[key] = {"kind": "vset", "p": arg}
+            await _ereply(
+                event,
+                f"{label}\n\n✏️ Exact value bhejo ({lo} .. {hi}{unit}):",
+                rows=[[_A("❌ CANCEL", "cancel")]],
+            )
         return
 
-    await event.answer()
+    if act == "vt":
+        if arg == "limiter":
+            voice_cfg["limiter"] = not bool(voice_cfg.get("limiter", True))
+            _save_voice()
+        await ui_show(event, _voice_panel_text("voice"), _voice_rows("voice"))
+        return
+
+    if act == "vpresets":
+        await ui_show(event, _voice_presets_text(), _presets_rows())
+        return
+
+    if act == "vpr":
+        kind = arg if arg in VOICE_PRESETS else "max"
+        apply_voice_preset(kind)
+        await ui_show(event, _voice_panel_text("voice"), _voice_rows("voice"))
+        return
+
+    # ---------------- 🛡 MUTE BYPASS ----------------
+    if act == "bp":
+        acc = _account_by_name(arg) if arg else None
+        if acc is None and len(accounts) == 1:
+            acc = next(iter(accounts.values()))
+        if acc is not None:
+            await ui_show(event, _bp_text(acc), _bp_rows(acc))
+            return
+        if not accounts:
+            await ui_show(event, "📭 Koi account login nahi hai.\n\n➕ ADD ACCOUNT dabao.",
+                          [[_A("➕ ADD ACCOUNT", "acc_add"), _A("⬅️ MENU", "menu")]])
+            return
+        await ui_show(event, "🛡 <b>MUTE BYPASS</b>\n\nAccount choose karo:", _bp_pick_rows())
+        return
+
+    if act == "bpt":
+        name, _, field = arg.partition(":")
+        acc = _account_by_name(name)
+        if not acc:
+            await ui_show(event, _ui_accounts_text(), _accounts_rows())
+            return
+        if field == "hide":
+            acc.hide = not acc.hide
+        elif field == "speaker":
+            acc.bypass = not acc.bypass
+        elif field == "guard":
+            acc.guard = not acc.guard
+        elif field == "helper":
+            others = [n for n in accounts if n != name]
+            cur = acc.helper
+            if not others:
+                acc.helper = None
+            elif cur is None or cur not in others:
+                acc.helper = others[0]
+            else:
+                idx = others.index(cur)
+                acc.helper = others[idx + 1] if idx + 1 < len(others) else None
+            if acc.helper:
+                await _sync_helper(acc)
+            else:
+                acc.relay_via.clear()
+        _save_bypass()
+        await ui_show(event, _bp_text(acc), _bp_rows(acc))
+        return
+
+    if act == "bpa":
+        acc = _account_by_name(arg)
+        if not acc:
+            await ui_show(event, _ui_accounts_text(), _accounts_rows())
+            return
+        note = await _apply_hide_all(acc)
+        await ui_show(event, _bp_text(acc) + "\n\n" + note, _bp_rows(acc))
+        return
 
 
-# ---- plain-text handler: pending inputs (target id / account add) + bottom keyboard ----
+# ---- plain-text handler: pending inputs + bottom keyboard presses ----
 
 async def nav_handler(event):
     raw = (event.raw_text or "").strip()
@@ -825,50 +891,38 @@ async def nav_handler(event):
     if pend:
         if not _is_authorized(uid):
             return
-        kind = pend.get("kind")
-
-        if kind == "vset":
-            vkey = pend.get("key")
-            nums = re.findall(r"-?\d+", txt)
-            if not nums or vkey not in VOICE_LIMITS:
-                await _ereply(event, "🔢 Sirf number bhejo (e.g. <code>80</code>)",
-                              buttons=_cancel_row(), parse_mode="html")
-                return
-            lo, hi, _step, unit, _label = VOICE_LIMITS[vkey]
-            val = int(max(lo, min(hi, int(nums[0]))))
-            voice_cfg[vkey] = val
-            _save_voice()
-            ui_pending.pop(key, None)
-            await _ereply(event, _voice_param_text(vkey) + f"\n\n✅ Set: <b>{val}{unit}</b>",
-                          buttons=_voice_param_kb(vkey), parse_mode="html")
+        # keyboard buttons (CANCEL / MENU etc.) hamesha kaam karte hain
+        hit = (ui_keymap.get(key) or {}).get(_nkey(raw)) or _NAV_FALLBACK.get(_nkey(raw))
+        if hit:
+            await ui_dispatch(event, hit)
             return
+        kind = pend.get("kind")
 
         if kind == "vjoin":
             nums = re.findall(r"-?\d+", txt)
             if not nums:
                 await _ereply(event, "🎯 Numeric chat ID bhejo (e.g. <code>-1001234567890</code>)",
-                              buttons=[_cancel_row()], parse_mode="html")
+                              rows=[[_A("❌ CANCEL", "cancel")]])
                 return
             ui_pending.pop(key, None)
             acc = _account_by_name(pend.get("acc", ""))
             if not acc or not acc.started:
-                await _ereply(event, f"❌ account <code>{pend.get('acc')}</code> available nahi hai",
-                              buttons=_ui_main_kb(), parse_mode="html")
+                await ui_show(event, f"❌ account <code>{pend.get('acc')}</code> available nahi hai")
                 return
             targets = [int(x) for x in nums]
             result = await acc.relay_on(chat_id, None, targets=targets)
-            await _ereply(event, result, buttons=_ui_main_kb(), parse_mode="html")
+            await ui_show(event, result)
             return
 
         if kind == "addname":
             name = re.sub(r"[^A-Za-z0-9_\-]", "", txt).lower()
             if not name or len(name) < 2 or len(name) > 32:
                 await _ereply(event, "❌ Naam galat hai.\nSirf a-z, 0-9, _ , - · 2-32 characters.\nDobara bhejo:",
-                              buttons=[_cancel_row()], parse_mode="html")
+                              rows=[[_A("❌ CANCEL", "cancel")]])
                 return
             if name in accounts:
                 await _ereply(event, f"❌ <code>{name}</code> pehle se hai.\nDusra naam bhejo, ya usko pehle LOGOUT karo.",
-                              buttons=[_cancel_row()], parse_mode="html")
+                              rows=[[_A("❌ CANCEL", "cancel")]])
                 return
             await _ui_add_prompt_phone(event, name)
             return
@@ -877,7 +931,7 @@ async def nav_handler(event):
             phone = re.sub(r"[\s\-()]", "", txt)
             if not re.fullmatch(r"\+?\d{7,15}", phone):
                 await _ereply(event, "❌ Phone galat hai. Country code ke saath bhejo.\nExample: <code>+91XXXXXXXXXX</code>",
-                              buttons=[_cancel_row()], parse_mode="html")
+                              rows=[[_A("❌ CANCEL", "cancel")]])
                 return
             name = pend.get("name")
             st = {
@@ -898,8 +952,7 @@ async def nav_handler(event):
                 await _ereply(event,
                               f"❌ Code request failed: {type(e).__name__}: {e}\n\n"
                               "Dobara try karo — ➕ ADD ACCOUNT dabao.",
-                              buttons=[[_btn("➕ ADD ACCOUNT", "ui:acc_add")], [_btn("⬅️ MENU", "ui:menu")]],
-                              parse_mode="html")
+                              rows=[[_A("➕ ADD ACCOUNT", "acc_add"), _A("⬅️ MENU", "menu")]])
                 return
             await _ui_add_prompt_otp(event, name, phone)
             return
@@ -907,18 +960,19 @@ async def nav_handler(event):
         if kind == "addotp":
             code = re.sub(r"\D", "", txt)
             if not code:
-                await _ereply(event, "🔐 Sirf digits bhejo (code).", buttons=[_cancel_row()], parse_mode="html")
+                await _ereply(event, "🔐 Sirf digits bhejo (code).",
+                              rows=[[_A("❌ CANCEL", "cancel")]])
                 return
             res = await _login_code(uid, code)
             st = pending_logins.get(uid)
             if st is None:
                 ui_pending.pop(key, None)
-                await _ereply(event, res, buttons=_ui_accounts_kb(), parse_mode="html")
+                await ui_show(event, res, _accounts_rows())
                 return
             if st.get("stage") == "password":
                 await _ui_add_prompt_2fa(event, st.get("name", pend.get("name", "")))
                 return
-            await _ereply(event, res, buttons=[_cancel_row()], parse_mode="html")
+            await _ereply(event, res, rows=[[_A("❌ CANCEL", "cancel")]])
             return
 
         if kind == "add2fa":
@@ -926,84 +980,35 @@ async def nav_handler(event):
             st = pending_logins.get(uid)
             if st is None:
                 ui_pending.pop(key, None)
-                await _ereply(event, res, buttons=_ui_accounts_kb(), parse_mode="html")
+                await ui_show(event, res, _accounts_rows())
                 return
-            await _ereply(event, res + "\n\nDobara password bhejo:", buttons=[_cancel_row()], parse_mode="html")
+            await _ereply(event, res + "\n\nDobara password bhejo:",
+                          rows=[[_A("❌ CANCEL", "cancel")]])
+            return
+
+        if kind == "vset":
+            p = pend.get("p", "")
+            m = re.search(r"-?\d+", txt)
+            if not m or p not in VOICE_LIMITS:
+                await _ereply(event, "🔢 Sirf number bhejo.",
+                              rows=[[_A("❌ CANCEL", "cancel")]])
+                return
+            lo, hi, step, unit, label = VOICE_LIMITS[p]
+            voice_cfg[p] = int(max(lo, min(hi, int(m.group(0)))))
+            _save_voice()
+            ui_pending.pop(key, None)
+            await ui_show(event, _vparam_text(p), _vparam_rows(p))
             return
 
         return
 
-    act = _nav_key(raw)
+    nk = _nkey(raw)
+    act = (ui_keymap.get(key) or {}).get(nk) or _NAV_FALLBACK.get(nk)
     if not act:
         return
     if not _is_authorized(uid):
-        if act == "help":
-            await _request_access(event)
         return
-
-    if act == "help":
-        await _ereply(event, _ui_main_text(), buttons=_ui_main_kb(), parse_mode="html")
-        return
-
-    if act == "voice":
-        await _ereply(event, _voice_panel_text("voice"), buttons=_voice_kb("voice"), parse_mode="html")
-        return
-
-    if act == "vjoin":
-        await _ui_vjoin_start(event)
-        return
-
-    if act == "vleave":
-        txt = await _ui_vleave(chat_id)
-        await _ereply(event, txt, buttons=_ui_main_kb(), parse_mode="html")
-        return
-
-    if act == "screen":
-        await _ui_screen_start_flow(event)
-        return
-
-    if act == "screenoff":
-        ok, err = await _ui_screen_off(chat_id)
-        await _ereply(
-            event,
-            ("🛑 <b>SCREEN SHARE OFF</b>" if ok else f"ℹ️ screen share chal raha hi nahi tha"),
-            buttons=_ui_main_kb(),
-            parse_mode="html",
-        )
-        return
-
-    if act in ("music", "fight", "hot", "clear"):
-        _apply_preset(act)
-        label = {
-            "music": "🎵 <b>MUSIC MODE — Bass Voice preset</b>",
-            "fight": "⚔️ <b>FIGHT MODE — Extreme Voice preset</b>",
-            "hot": "🔥 <b>HOT MODE — MAX VOICE preset</b>",
-            "clear": "✨ <b>CLEAR LOUD — Clear Voice preset</b>",
-        }[act]
-        await _ereply(event, label + "\n\n🎚 VOICE ENGINE button se fine-tune kar sakte ho.",
-                      buttons=_ui_main_kb(), parse_mode="html")
-        return
-
-    if act == "mute":
-        for a in accounts.values():
-            a.is_muted = True
-        await _ereply(event, f"🔇 all muted ({len(accounts)}) — audio continues",
-                      buttons=_ui_main_kb(), parse_mode="html")
-        return
-
-    if act == "unmute":
-        for a in accounts.values():
-            a.is_muted = False
-        await _ereply(event, f"🔊 all unmuted ({len(accounts)})", buttons=_ui_main_kb(), parse_mode="html")
-        return
-
-    if act == "accounts":
-        await _ereply(event, _ui_accounts_text(), buttons=_ui_accounts_kb(), parse_mode="html")
-        return
-
-    if act == "status":
-        await _ereply(event, _ui_status_text(), buttons=_ui_main_kb(), parse_mode="html")
-        return
+    await ui_dispatch(event, act)
 
 
 # ---- MongoDB (Railway / cloud friendly storage) ----
@@ -1158,6 +1163,12 @@ voice_cfg: dict = dict(VOICE_DEFAULTS)
 voice_mode: str = "normal"      # normal / music / fight / hot / clear
 voice_preset: str = "max"       # last preset applied
 
+# voice engine = fight_v9 (PRO) ka hi code — wahi naam, wahi values
+audio_config = voice_cfg
+DEFAULT_AUDIO = VOICE_DEFAULTS
+AUDIO_LIMITS = VOICE_LIMITS
+PRESETS = VOICE_PRESETS
+
 
 def clamp(value, low, high):
     return max(low, min(high, value))
@@ -1221,7 +1232,6 @@ def vadj(key, delta):
     voice_cfg[key] = int(max(lo, min(hi, cur + int(delta))))
     _save_voice()
     return voice_cfg[key]
-
 
 
 def _session_load():
@@ -1660,13 +1670,23 @@ class Account:
         self.session_string = session_string
         self.user = TelegramClient(StringSession(session_string), API_ID, API_HASH)
         self.call = None
-        self.relay_targets = {}
+        self.relay_targets = {}      # source chat -> {target chat: gain}
         self.voice_procs = {}        # source chat -> VoiceProcessor
+        self.relay_via = {}          # (source, target) -> helper account name
         self.is_muted = False
         self.started = False
         self.handler_registered = False
         self.me = None
         self.last_audio = b""
+        # ---- 🛡 MUTE BYPASS (per account) ----
+        self.bypass = False          # 🔀 speaker track
+        self.guard = False           # 🛡 auto-unmute
+        self.helper = None           # 🔁 relay via (doosre account ka naam)
+        self.hide = False            # 🕵️ anonymous admin in target groups
+        self.server_muted = False
+        self.guard_hits = 0
+        self.bypass_frames = 0
+        self._mute_watch_done = False
 
     async def start(self):
         if self.started:
@@ -1685,6 +1705,7 @@ class Account:
         self.me = await asyncio.wait_for(self.user.get_me(), timeout=30)
         self.call = PyTgCalls(self.user)
         await asyncio.wait_for(self.call.start(), timeout=60)
+        self._start_mute_watch()
         self.started = True
         print(f"🟢 account {self.name} connected (id={self.me.id})", flush=True)
 
@@ -1762,6 +1783,9 @@ class Account:
         lines = [f"🎙️ <b>RELAY ON</b> ({self.name})", f"Source: <code>{source}</code>"]
         for t in all_targets:
             lines.append(f"Target: <code>{t}</code>  gain=<b>{tmap[t]:.2f}</b>")
+        if self.helper:
+            note = await _sync_helper(self)
+            lines.append(f"🔁 {note}")
         return "\n".join(lines)
 
     def set_target_gain(self, source, target, gain):
@@ -1775,6 +1799,8 @@ class Account:
         targets = self.relay_targets.pop(source, None)
         if not targets:
             return "ℹ️ no relay on this source"
+        for key in [k for k in self.relay_via if k[0] == source]:
+            self.relay_via.pop(key, None)
         try:
             await self.call.leave_call(source)
         except Exception:
@@ -1805,6 +1831,132 @@ class Account:
             return f"✅ shadow `{self.name}` recording `{target}` (mic active)"
         except Exception as e:
             return f"❌ shadow failed: {type(e).__name__}: {e}"
+
+    async def glitch_file(self, target, audio_path):
+        if not self.started:
+            return "❌ account not started"
+        try:
+            await self.call.play(target, MediaStream(audio_path))
+            return f"✅ playing in `{target}`"
+        except Exception as e:
+            return f"❌ play failed: {type(e).__name__}: {e}"
+
+
+    # ==================== 🛡 MUTE BYPASS ====================
+    def helper_acc(self):
+        """Jis account se hamari audio nikalti hai (relay helper), agar set + online ho."""
+        if not self.helper:
+            return None
+        h = accounts.get(self.helper)
+        if h is None or h is self or not h.started or h.call is None:
+            return None
+        return h
+
+    def bypass_label(self):
+        if self.helper:
+            h = self.helper_acc()
+            return f"🔁 {h.name}" if h else f"🔁 {self.helper} (offline)"
+        if self.bypass:
+            return "🔀 speaker"
+        if self.guard:
+            return "🛡 auto-unmute"
+        if self.hide:
+            return "🕵️ hide"
+        return "off"
+
+    def _start_mute_watch(self):
+        """Group call participant updates -> pata chalta hai ki group ne hame mute kab kiya."""
+        if self._mute_watch_done:
+            return
+        self._mute_watch_done = True
+        try:
+            from telethon.tl import types as _tt
+        except Exception:
+            return
+
+        async def _on_raw(ev):
+            try:
+                if not isinstance(ev, _tt.UpdateGroupCallParticipants):
+                    return
+                me_id = self.me.id if self.me else 0
+                if not me_id:
+                    return
+                for p in (getattr(ev, "participants", None) or []):
+                    peer = getattr(p, "peer", None)
+                    uid = getattr(peer, "user_id", None)
+                    if uid is None or int(uid) != int(me_id):
+                        continue
+                    muted = bool(getattr(p, "muted", False))
+                    was = self.server_muted
+                    self.server_muted = muted
+                    if muted and not was:
+                        print(f"🔇 [{self.name}] group-muted — bypass={self.bypass_label()}", flush=True)
+                        if self.guard:
+                            asyncio.create_task(self.unmute_self())
+                        if self.helper:
+                            asyncio.create_task(_sync_helper(self))
+                    return
+            except Exception as e:
+                print(f"⚠ [{self.name}] mute watch: {type(e).__name__}: {e}", flush=True)
+
+        try:
+            self.user.add_event_handler(_on_raw, events.Raw(_tt.UpdateGroupCallParticipants))
+        except Exception as e:
+            print(f"⚠ [{self.name}] mute watch not available: {e}", flush=True)
+
+    async def unmute_self(self):
+        """🛡 Auto-Unmute — jis group me 'Manage Video Chats' right ho, wahan khud ko unmute karo."""
+        fn = getattr(self.call, "unmute", None)
+        if fn is None:
+            return False
+        ok = False
+        for cid in list(self.relay_targets.keys()):
+            try:
+                await asyncio.wait_for(fn(cid), timeout=10)
+                ok = True
+            except Exception as e:
+                print(f"⚠ [{self.name}] unmute {cid}: {type(e).__name__}: {e}", flush=True)
+        if ok:
+            self.server_muted = False
+            self.guard_hits += 1
+            print(f"🛡 [{self.name}] auto-unmute ok (#{self.guard_hits})", flush=True)
+        return ok
+
+    async def apply_hide(self, target):
+        """🕵️ Account hide — is account ko target group me ANONYMOUS admin bana do."""
+        from telethon.tl.functions.channels import EditAdminRequest, GetParticipantRequest
+        from telethon.tl.types import ChatAdminRights
+        try:
+            channel = await self.user.get_input_entity(target)
+            me_in = await self.user.get_input_entity("me")
+            rights = None
+            try:
+                res = await self.user(GetParticipantRequest(channel=channel, participant=me_in))
+                part = getattr(res, "participant", None)
+                rights = getattr(part, "admin_rights", None)
+            except Exception:
+                rights = None
+            kw = {}
+            if rights is not None:
+                try:
+                    kw = {k: v for k, v in rights.to_dict().items() if isinstance(v, bool)}
+                except Exception:
+                    kw = {}
+            kw["anonymous"] = True
+            kw.setdefault("manage_call", True)
+            kw.setdefault("delete_messages", True)
+            kw.setdefault("ban_users", True)
+            kw.setdefault("invite_users", True)
+            try:
+                new_rights = ChatAdminRights(**kw)
+            except TypeError:
+                new_rights = ChatAdminRights(anonymous=True, manage_call=True)
+            await self.user(EditAdminRequest(channel=channel, user_id=me_in,
+                                             admin_rights=new_rights, rank=""))
+            return True, "ok"
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+
 
 # ============================================================
 # ACCOUNT REGISTRY
@@ -1837,19 +1989,124 @@ def _any_account():
 
 
 # ============================================================
+# 🛡 MUTE BYPASS — helpers / persistence
+# ============================================================
+
+bypass_settings: dict = {}
+
+
+def _save_bypass():
+    data = {}
+    for name, acc in accounts.items():
+        data[name] = {"hide": bool(acc.hide), "bypass": bool(acc.bypass),
+                      "guard": bool(acc.guard), "helper": acc.helper}
+    try:
+        _state_save("bypass_settings", data)
+    except Exception:
+        pass
+
+
+def _load_bypass():
+    global bypass_settings
+    try:
+        d = _state_load("bypass_settings")
+    except Exception:
+        d = None
+    bypass_settings = d if isinstance(d, dict) else {}
+
+
+def _apply_bypass_settings(acc):
+    d = bypass_settings.get(acc.name)
+    if not isinstance(d, dict):
+        return
+    acc.hide = bool(d.get("hide", False))
+    acc.bypass = bool(d.get("bypass", False))
+    acc.guard = bool(d.get("guard", False))
+    acc.helper = d.get("helper") or None
+
+
+async def _apply_hide_all(acc):
+    """Is account ke sabhi target groups me anonymous-admin hide lagao."""
+    okc, fails = 0, []
+    for source, tmap in list(acc.relay_targets.items()):
+        for t in list(tmap):
+            ok, msg = await acc.apply_hide(t)
+            if ok:
+                okc += 1
+            else:
+                fails.append(f"{t}: {msg[:70]}")
+    if okc == 0 and not fails:
+        return "ℹ️ Pehle kisi target pe VC JOIN karo, phir hide lagao."
+    out = f"🕵️ Hidden in {okc} group(s)"
+    if fails:
+        out += "\n⚠ " + "\n".join(fails[:3])
+    return out
+
+
+async def _sync_helper(acc):
+    """🔁 Relay via — helper account ko acc ke sab target calls me join karao."""
+    h = acc.helper_acc()
+    if h is None:
+        acc.relay_via.clear()
+        return "helper offline"
+    params = AudioParameters(bitrate=96000, channels=CHANNELS)
+    joined, failed = 0, 0
+    for source, tmap in list(acc.relay_targets.items()):
+        for t in list(tmap):
+            try:
+                ok, err = await h._resolve_entity(t)
+                if not ok:
+                    failed += 1
+                    continue
+                await h.call.play(t, MediaStream(ExternalMedia.AUDIO, params))
+                acc.relay_via[(source, t)] = h.name
+                joined += 1
+            except Exception as e:
+                failed += 1
+                print(f"⚠ helper join {t}: {type(e).__name__}: {e}", flush=True)
+    if joined:
+        print(f"🔁 helper {h.name} carrying {acc.name}: {joined} target(s)", flush=True)
+    return f"helper {h.name}: joined {joined}, failed {failed}"
+
+
+# ============================================================
 # FRAME HANDLER — NON-BLOCKING + CONTINUOUS
 # ============================================================
 
-async def _safe_send(acc, target, audio, targets):
+def _track_device(sender):
+    """🔀 Speaker track jab bypass ON ho (group mic-mute is par lagta hi nahi)."""
+    spk = getattr(Device, "SPEAKER", None)
+    if sender is not None and sender.bypass and spk is not None:
+        return spk
+    return Device.MICROPHONE
+
+
+async def _safe_send(sender, target, audio, targets, device=None):
+    device = device or Device.MICROPHONE
     try:
-        await acc.call.send_frame(target, Device.MICROPHONE, audio)
+        await sender.call.send_frame(target, device, audio)
     except Exception as e:
+        if device != Device.MICROPHONE:
+            try:                              # purani library: speaker track nahi hai
+                await sender.call.send_frame(target, Device.MICROPHONE, audio)
+                return
+            except Exception:
+                pass
         msg = str(e).lower()
         if "not found" in msg or "invalid" in msg:
             targets.pop(target, None)
         else:
-            print(f"[{acc.name}] send_frame({target}): "
-                  f"{type(e).__name__}: {e}", flush=True)
+            print(f"[{sender.name}] send_frame({target}): {type(e).__name__}: {e}", flush=True)
+
+
+def _sender_for(acc, source, target):
+    """Target ka frame kaun bhejega — khud, ya 🔁 helper account."""
+    vname = acc.relay_via.get((source, target))
+    if vname:
+        h = accounts.get(vname)
+        if h is not None and h is not acc and h.started and h.call is not None:
+            return h
+    return acc
 
 
 def _make_frame_handler(acc: Account):
@@ -1875,25 +2132,25 @@ def _make_frame_handler(acc: Account):
             try:
                 _ss_audio_feed(mixed.tobytes())
                 loop = asyncio.get_event_loop()
-                audio = await loop.run_in_executor(
-                    DSP_EXECUTOR, process_pcm, mixed.tobytes(), source
-                )
+                audio = await loop.run_in_executor(DSP_EXECUTOR, process_pcm,
+                                                   mixed.tobytes(), source)
                 acc.last_audio = audio
 
                 for t, gain in list(targets.items()):
+                    sender = _sender_for(acc, source, t)
+                    dev = _track_device(sender)
                     out = audio
                     if abs(gain - 1.0) > 0.01:
                         arr = (np.frombuffer(audio, dtype=np.int16).astype(np.float32) * gain)
                         out = np.clip(arr, -32768, 32767).astype(np.int16).tobytes()
-                    asyncio.create_task(_safe_send(acc, t, out, targets))
+                    asyncio.create_task(_safe_send(sender, t, out, targets, dev))
+                    if sender is not acc:
+                        acc.bypass_frames += 1
             except Exception as exc:
-                print(f"[{acc.name}] frame_handler: "
-                      f"{type(exc).__name__}: {exc}", flush=True)
+                print(f"[{acc.name}] frame_handler: {type(exc).__name__}: {exc}", flush=True)
 
         except Exception as e:
-            print(f"[{acc.name}] frame_handler FATAL: "
-                  f"{type(e).__name__}: {e}", flush=True)
-            return
+            print(f"[{acc.name}] frame_handler FATAL: {type(e).__name__}: {e}", flush=True)
 
     return frame_handler
 
@@ -3259,6 +3516,7 @@ async def _login_finish(chat_id, st):
     except Exception:
         pass
     acc = Account(name, session_str)
+    _apply_bypass_settings(acc)
     accounts[name] = acc
     try:
         await acc.start()
@@ -3281,7 +3539,9 @@ async def _login_finish(chat_id, st):
 
 
 # ============================================================
-# VOICE ENGINE PANEL (inline buttons)
+# VOICE ENGINE — AUDIO STUDIO (bottom keyboard)
+#   engine = fight_v9 PRO ka hi: EQ/clarity -> denoise -> auto-loudness ->
+#   compressor -> volume -> drive -> echo/reverb -> width -> limiter
 # ============================================================
 
 def _voice_panel_text(page="voice", note=None):
@@ -3304,29 +3564,29 @@ def _voice_panel_text(page="voice", note=None):
     return "\n".join(lines)
 
 
-def _voice_kb(page="voice"):
+def _voice_rows(page="voice"):
     page = page if page in VOICE_PAGES else "voice"
-    rows = [[_btn(t, f"ui:vpage:{k}") for k, (t, _) in VOICE_PAGES.items()]]
+    rows = [[_A(t, f"vp:{k}") for k, (t, _) in VOICE_PAGES.items()]]
     cells = []
     for p in VOICE_PAGES[page][1]:
         lo, hi, step, unit, label = VOICE_LIMITS[p]
-        cells.append(_btn(f"{label} · {voice_cfg[p]}{unit}", f"ui:vparam:{p}"))
+        cells.append(_A(f"{label} · {voice_cfg[p]}{unit}", f"vparam:{p}"))
     if page == "voice":
         on = bool(voice_cfg.get("limiter", True))
-        cells.append(_btn(f"🛡 Limiter: {'ON' if on else 'OFF'}", "ui:vlim"))
+        cells.append(_A(f"🛡 Limiter: {'ON' if on else 'OFF'}", "vt:limiter"))
     rows += [cells[i:i + 2] for i in range(0, len(cells), 2)]
-    rows.append([_btn("🎯 PRESETS", "ui:vpresets"), _btn("⬅️ MENU", "ui:menu")])
+    rows.append([_A("🎯 PRESETS", "vpresets"), _A("⬅️ MENU", "menu")])
     return rows
 
 
-def _voice_page_of(p):
+def _vpage_of(p):
     for pg, (_t, keys) in VOICE_PAGES.items():
         if p in keys:
             return pg
     return "voice"
 
 
-def _voice_param_text(p):
+def _vparam_text(p):
     lo, hi, step, unit, label = VOICE_LIMITS[p]
     v = voice_cfg[p]
     return (
@@ -3337,264 +3597,32 @@ def _voice_param_text(p):
     )
 
 
-def _voice_param_kb(p):
+def _vparam_rows(p):
     lo, hi, step, unit, label = VOICE_LIMITS[p]
     return [
-        [_btn("➖ LESS", f"ui:vadj:{p}:-{step}"), _btn("➕ MORE", f"ui:vadj:{p}:+{step}")],
-        [_btn("✏️ SET EXACT", f"ui:vset:{p}")],
-        [_btn("⬅️ BACK", f"ui:vpage:{_voice_page_of(p)}"), _btn("🎯 PRESETS", "ui:vpresets")],
+        [_A(f"➖ LESS {label}", f"vadj:{p}:-{step}"), _A(f"➕ MORE {label}", f"vadj:{p}:+{step}")],
+        [_A("✏️ SET EXACT", f"vset:{p}")],
+        [_A("⬅️ BACK", f"vp:{_vpage_of(p)}"), _A("🎯 PRESETS", "vpresets")],
     ]
 
 
-def _voice_presets_text():
+def _voice_presets_text(note=None):
     lines = ["🎯 <b>VOICE PRESETS</b>", ""]
+    if note:
+        lines.append(note)
     for _k, (label, _v) in VOICE_PRESETS.items():
         lines.append(label)
     lines.append("")
-    lines.append("Koi bhi preset dabao — sab accounts pe turant lag jayega.")
+    lines.append("Neeche koi bhi preset dabao — sab accounts pe turant lag jayega.")
     return "\n".join(lines)
 
 
-def _voice_presets_kb():
+def _presets_rows():
     keys = list(VOICE_PRESETS)
-    cells = [_btn(VOICE_PRESETS[k][0], f"ui:vpr:{k}") for k in keys]
+    cells = [_A(VOICE_PRESETS[k][0], f"vpr:{k}") for k in keys]
     rows = [cells[i:i + 2] for i in range(0, len(cells), 2)]
-    rows.append([_btn("🎚 VOICE ENGINE", "ui:vpage:voice"), _btn("⬅️ MENU", "ui:menu")])
+    rows.append([_A("🎚 VOICE ENGINE", "voice"), _A("⬅️ MENU", "menu")])
     return rows
-
-
-# ============================================================
-# CALLBACK ROUTER
-# ============================================================
-
-async def callback_handler(event):
-    try:
-        raw = event.data.decode() if isinstance(event.data, bytes) else event.data
-
-        if raw.startswith("apr:"):
-            await _approve_callback(event, raw)
-            return
-
-        if not _is_authorized(event.sender_id):
-            await event.answer(fstr("⛔ access not approved"), alert=True)
-            return
-
-        if raw.startswith("ui:"):
-            await ui_callback(event, raw)
-            return
-
-        await event.answer()
-    except Exception as e:
-        print(f"❌ callback err: {type(e).__name__}: {e}", flush=True)
-
-
-# ============================================================
-# ACCESS CONTROL — approved users + /approve
-# ============================================================
-
-approved_users = set()          # extra users allowed to use the bot
-pending_users = {}              # uid -> {"name": ..., "username": ..., "ts": ...}
-
-
-def _approved_load():
-    stored = _state_load("approved_users", [])
-    if isinstance(stored, list):
-        for uid in stored:
-            try:
-                approved_users.add(int(uid))
-            except Exception:
-                pass
-    pend = _state_load("pending_users", {})
-    if isinstance(pend, dict):
-        for k, v in pend.items():
-            try:
-                pending_users[int(k)] = v if isinstance(v, dict) else {}
-            except Exception:
-                pass
-    return approved_users
-
-
-def _approved_save():
-    _state_save("approved_users", sorted(int(u) for u in approved_users))
-    _state_save("pending_users", {str(k): v for k, v in pending_users.items()})
-
-
-def _user_label(uid):
-    info = pending_users.get(int(uid)) or {}
-    name = info.get("name") or ""
-    uname = info.get("username") or ""
-    if uname:
-        return f"{name} (@{uname})" if name else f"@{uname}"
-    return name or "-"
-
-
-def _is_owner_like(uid):
-    return uid == OWNER_ID or uid in OWNER_IDS or uid in sudo_users
-
-
-async def _request_access(event):
-    """Un-approved user -> owner ko approve button bhejo."""
-    uid = int(event.sender_id)
-    if uid in pending_users:
-        await _ereply(event, "⏳ Aapki request owner ke paas hai — approve hone ka wait karo.")
-        return
-    name, uname = "", ""
-    try:
-        sender = await event.get_sender()
-        name = (getattr(sender, "first_name", "") or "").strip()
-        uname = getattr(sender, "username", None) or ""
-    except Exception:
-        pass
-    pending_users[uid] = {"name": name, "username": uname, "ts": time.time()}
-    _approved_save()
-    await _ereply(
-        event,
-        "⏳ Access request bhej diya gaya hai.\nOwner approve karega tab bot use kar paoge.",
-        buttons=None,
-        parse_mode="html",
-    )
-    owners = set(OWNER_IDS) if OWNER_IDS else set()
-    if OWNER_ID:
-        owners.add(OWNER_ID)
-    text = fancy_html(
-        "🆕 <b>ACCESS REQUEST</b>\n\n"
-        f"User: <b>{name or '-'}</b>\n"
-        f"Username: @{uname or '-'}\n"
-        f"ID: <code>{uid}</code>\n\n"
-        f"Approve: <code>/approve {uid}</code>"
-    )
-    for oid in owners:
-        try:
-            await bot.send_message(
-                oid, text, parse_mode="html",
-                buttons=[[
-                    Button.inline(fstr("✅ APPROVE"), f"apr:ok:{uid}".encode()),
-                    Button.inline(fstr("❌ DENY"), f"apr:no:{uid}".encode()),
-                ]],
-            )
-        except Exception as e:
-            print(f"⚠️ owner notify failed ({oid}): {type(e).__name__}: {e}", flush=True)
-
-
-async def _approve_command(event, cmd, args):
-    sender_id = event.sender_id
-    if not _is_owner_like(sender_id):
-        await _ereply(event, "⛔ Sirf owner access approve kar sakta hai.")
-        return
-
-    if cmd == "approved":
-        if not approved_users:
-            await _ereply(event, "👥 Approved users: koi nahi.", parse_mode="html")
-            return
-        lines = ["👥 <b>APPROVED USERS</b>", ""]
-        for u in sorted(approved_users):
-            lines.append(f"• <code>{u}</code> — {_user_label(u)}")
-        await _ereply(event, "\n".join(lines), parse_mode="html")
-        return
-
-    if cmd == "pending":
-        if not pending_users:
-            await _ereply(event, "📭 Koi pending request nahi.", parse_mode="html")
-            return
-        lines = ["📥 <b>PENDING REQUESTS</b>", ""]
-        for u, info in pending_users.items():
-            lines.append(f"• <code>{u}</code> — {info.get('name') or '-'} "
-                         f"@{info.get('username') or '-'}")
-            lines.append(f"   <code>/approve {u}</code>")
-        await _ereply(event, "\n".join(lines), parse_mode="html")
-        return
-
-    uid = None
-    if event.reply_to_msg_id:
-        try:
-            reply = await event.get_reply_message()
-            if reply is not None:
-                uid = int(reply.sender_id)
-        except Exception:
-            uid = None
-    if uid is None and args and args[0].lstrip("-").isdigit():
-        uid = int(args[0])
-    if uid is None and args:
-        try:
-            ent = await bot.get_entity(args[0])
-            uid = int(ent.id)
-        except Exception:
-            uid = None
-    if uid is None:
-        await _ereply(
-            event,
-            "Usage:\n"
-            "• Kisi ke message pe reply karke <code>/approve</code>\n"
-            "• ya <code>/approve &lt;user_id&gt;</code>\n"
-            "• ya <code>/approve @username</code>",
-            parse_mode="html",
-        )
-        return
-
-    uid = int(uid)
-    if cmd == "approve":
-        approved_users.add(uid)
-        pending_users.pop(uid, None)
-        _approved_save()
-        await _ereply(
-            event,
-            f"✅ Approved: <code>{uid}</code>\nAb ye user bot use kar sakta hai.",
-            parse_mode="html",
-        )
-        try:
-            await bot.send_message(
-                uid, fancy_html("✅ Aapko bot ka access mil gaya — /start dabao."),
-            )
-        except Exception:
-            pass
-        return
-
-    # unapprove / deny
-    approved_users.discard(uid)
-    pending_users.pop(uid, None)
-    _approved_save()
-    label = "❌ Denied" if cmd == "deny" else "🚫 Access removed"
-    await _ereply(event, f"{label}: <code>{uid}</code>", parse_mode="html")
-
-
-async def _approve_callback(event, raw):
-    parts = raw.split(":")
-    act = parts[1] if len(parts) > 1 else ""
-    try:
-        uid = int(parts[2])
-    except Exception:
-        await event.answer()
-        return
-    if not _is_owner_like(event.sender_id):
-        await event.answer(fstr("owner only"), alert=True)
-        return
-    if act == "ok":
-        approved_users.add(uid)
-        pending_users.pop(uid, None)
-        _approved_save()
-        try:
-            await event.edit(fancy_html(f"✅ <b>APPROVED</b>\n<code>{uid}</code>"),
-                             parse_mode="html")
-        except Exception:
-            pass
-        try:
-            await bot.send_message(uid, fancy_html("✅ Aapko bot ka access mil gaya — /start dabao."))
-        except Exception:
-            pass
-        await event.answer(fstr("approved"))
-        return
-    if act == "no":
-        approved_users.discard(uid)
-        pending_users.pop(uid, None)
-        _approved_save()
-        try:
-            await event.edit(fancy_html(f"❌ <b>DENIED</b>\n<code>{uid}</code>"),
-                             parse_mode="html")
-        except Exception:
-            pass
-        await event.answer(fstr("denied"))
-        return
-    await event.answer()
 
 
 # ============================================================
@@ -3604,8 +3632,7 @@ async def _approve_callback(event, raw):
 def _is_authorized(uid):
     if not OWNER_ID:
         return True
-    return (uid == OWNER_ID or uid in OWNER_IDS or uid in sudo_users
-            or uid in approved_users)
+    return uid == OWNER_ID or uid in OWNER_IDS or uid in sudo_users
 
 
 def _is_auth(event):
@@ -3635,24 +3662,14 @@ async def _controller_inner(event):
     rate_limit[sender_id] = now
 
     words = text.split()
-    cmd_word = words[0].lower().split("@", 1)[0] if words else ""
-    args = words[1:]
-
-    if cmd_word in {"/start", "/help"}:
-        if not _is_authorized(sender_id):
-            await _request_access(event)
-            return
-        await _ereply(event, _ui_main_text(), buttons=_ui_main_kb(), parse_mode="html")
-        return
-
-    if cmd_word in {"/approve", "/unapprove", "/approved", "/pending", "/deny"}:
-        await _approve_command(event, cmd_word.lstrip("/"), args)
+    if words and words[0].lower().split("@", 1)[0] in {"/start", "/help"}:
+        await _ereply(event, _ui_main_text())
         return
 
     if not text.startswith(PREFIX):
         return
 
-    # baaki slash commands disabled — sab kuch UI buttons se hota hai
+    # --- slash commands are DISABLED: everything works from UI buttons only ---
     return
 
 
@@ -3738,6 +3755,7 @@ async def _load_accounts_bg():
         try:
             print(f"▶️ loading account {name} ...", flush=True)
             acc = Account(name, session_str)
+            _apply_bypass_settings(acc)
             await asyncio.wait_for(acc.start(), timeout=120)
             if not acc.handler_registered:
                 acc.call.on_update(
@@ -3759,7 +3777,7 @@ async def _load_accounts_bg():
 async def main():
     global bot, watchdog_task
 
-    print("🚀 Starting TOXIC RELAY bot...", flush=True)
+    print("🚀 Starting TOXIC RELAY bot v3.0 (VOICE PRO)...", flush=True)
 
     try:
         mongo_ok = await asyncio.to_thread(_mongo_ok)
@@ -3768,8 +3786,7 @@ async def main():
         print(f"⚠️ mongo check failed: {type(e).__name__}: {e}", flush=True)
     print(
         f"🗄️ storage: {'MongoDB ' + MONGO_DB_NAME if mongo_ok else 'local JSON file'}"
-        f" · dsp={'full' if SCIPY_OK else 'basic'}"
-        f" · voice preset={voice_preset}",
+        f" · dsp={'full' if SCIPY_OK else 'basic'}",
         flush=True,
     )
 
@@ -3783,13 +3800,11 @@ async def main():
 
     try:
         _load_voice()
+        _load_bypass()
+        print(f"🎚 voice engine: preset={voice_preset} mode={voice_mode} · "
+              f"bypass accounts={len(bypass_settings)}", flush=True)
     except Exception as e:
-        print(f"⚠️ voice load failed: {type(e).__name__}: {e}", flush=True)
-
-    try:
-        await asyncio.to_thread(_approved_load)
-    except Exception as e:
-        print(f"⚠️ approved load failed: {type(e).__name__}: {e}", flush=True)
+        print(f"⚠️ settings load failed: {type(e).__name__}: {e}", flush=True)
 
     # quick network diagnostic (so the log shows whether Telegram is reachable)
     try:
@@ -3829,26 +3844,16 @@ async def main():
 
     try:
         from telethon.tl.functions.bots import SetBotCommandsRequest
-        from telethon.tl.types import BotCommand, BotCommandScopeDefault
+        from telethon.tl.types import BotCommandScopeDefault
+        # slash command list is intentionally EMPTY — sab kuch UI buttons se hota hai
         await asyncio.wait_for(bot(SetBotCommandsRequest(
             scope=BotCommandScopeDefault(), lang_code="",
-            commands=[
-                BotCommand(command="start", description="Open menu"),
-                BotCommand(command="help", description="Help / menu"),
-                BotCommand(command="approve", description="Approve a user (owner)"),
-                BotCommand(command="unapprove", description="Remove a user (owner)"),
-                BotCommand(command="approved", description="Approved users list"),
-                BotCommand(command="pending", description="Pending access requests"),
-            ],
+            commands=[],
         )), timeout=20)
     except Exception as e:
         print(f"⚠️ set commands failed: {type(e).__name__}: {e}", flush=True)
 
-    # normal prefix commands + /approve family (always on "/" even if PREFIX is changed)
-    _cmd_re = ("^(" + re.escape(PREFIX)
-               + r"|/(?:start|help|approve|unapprove|approved|pending|deny)(?:@\w+)?(?:\s|$))")
-
-    @bot.on(events.NewMessage(pattern=_cmd_re))
+    @bot.on(events.NewMessage(pattern="^" + re.escape(PREFIX)))
     async def _on_cmd(event):
         try:
             await controller(event)
@@ -3862,13 +3867,6 @@ async def main():
         except Exception as e:
             print(f"❌ _on_nav err: {type(e).__name__}: {e}", flush=True)
 
-    @bot.on(events.CallbackQuery())
-    async def _on_cb(event):
-        try:
-            await callback_handler(event)
-        except Exception as e:
-            print(f"❌ _on_cb err: {type(e).__name__}: {e}", flush=True)
-
     try:
         @bot.on(events.ChatAction())
         async def _on_chat_action(event):
@@ -3877,9 +3875,10 @@ async def main():
                     return
                 me = await bot.get_me()
                 if me.id in list(event.user_ids or []):
+                    kb, amap = _rows_markup(MAIN_ROWS)
                     await bot.send_message(
                         event.chat_id, fancy_html(_ui_main_text()),
-                        parse_mode="html", buttons=_ui_main_kb()
+                        parse_mode="html", buttons=kb
                     )
             except Exception as e:
                 print(f"❌ _on_chat_action err: {type(e).__name__}: {e}", flush=True)
