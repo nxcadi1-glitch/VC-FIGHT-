@@ -1,4 +1,39 @@
 # STATUS — newulimate (TOXIC RELAY — VOICE PRO, Railway)
+- ## 2026-12-31 — v3.0  (bottom keyboard ONLY — inline buttons removed)
+  - **All inline keyboards removed.** No `Button.inline`, no `CallbackQuery` handler,
+    no `ui:` callbacks. Every screen is a normal message + a **bottom reply keyboard**
+    (ReplyKeyboardMarkup, persistent/resize). Pressing a bottom button = plain text,
+    mapped back to its action through `ui_keymap` (per chat+user) + `_NAV_FALLBACK`.
+  - Context switches the bottom keyboard:
+      * main   : HELP/MENU, VC JOIN, VC LEAVE, SCREEN SHARE, SCREEN OFF,
+                 MUSIC/FIGHT/HOT/CLEAR, MUTE/UNMUTE, ACCOUNTS, STATUS,
+                 VOICE ENGINE, MUTE BYPASS
+      * accounts: one button per account (🟢/🔴 name), ADD ACCOUNT, MUTE BYPASS,
+                 REFRESH, MENU
+      * account : VC JOIN, SCREEN SHARE, MUTE BYPASS, TOGGLE MUTE, LOGOUT, ACCOUNTS
+      * bypass  : hide / speaker / auto-unmute / relay-via toggles, APPLY HIDE NOW,
+                 BACK, MENU
+      * voice   : tabs 🎙 VOICE / 🎼 TONE / 🌀 EFFECTS, one button per setting
+                 (label + live value), 🛡 Limiter, 🎯 PRESETS, MENU
+      * param   : ➖ LESS / ➕ MORE (one step), ✏️ SET EXACT (text input),
+                 BACK, PRESETS
+      * prompts : ❌ CANCEL  (login wizard, VC JOIN target, SET EXACT)
+  - LOGOUT now asks confirmation via bottom keyboard (✅ YES, LOGOUT / ❌ NO).
+  - `ui_show()` keeps the chat clean: the previous panel message is deleted after a new
+    screen is sent (best effort; ignored if Telegram refuses).
+  - Voice engine unchanged = fight_v9 PRO code exactly (Audio Studio): EQ/clarity,
+    denoise, auto-loudness (agc), compressor, volume, drive/overdrive, echo + delay,
+    reverb, stereo width, limiter; presets clear/loud/extreme/max/bass/hall/flat;
+    mode buttons music->bass, fight->extreme, hot->max, clear->clear.
+    Constants aliased to the original names (audio_config / DEFAULT_AUDIO /
+    AUDIO_LIMITS / PRESETS).
+  - Still no slash commands (`/start` only opens the menu).
+  - Verified with the local mock harness: 65 checks pass (main/accounts/account/bypass
+    screens, voice tabs + param screens + ➖/➕ + SET EXACT + presets + limiter,
+    VC JOIN flow, add-account wizard + cancel, logout confirm + removal, mode/mute/
+    status buttons, no label collisions in any keyboard, zero inline button code).
+    Real Telegram run still happens on Railway.
+
 - ## 2026-12-31 — v2.0  (MERGED: v1.5 bot + fight_v9 PRO voice engine + mute bypass)
   - Audio: old FX chain (process_pcm / glitch / LIMIT_BYPASS caps / FX panel) removed.
     New `VoiceProcessor` (from Audio Forwarder v9 PRO):

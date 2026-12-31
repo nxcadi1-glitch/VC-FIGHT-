@@ -191,3 +191,23 @@ Account par tap karo -> **🛡 MUTE BYPASS** (ya main menu ka 🛡 MUTE BYPASS b
   mute, helper relay routing, unmute, anonymous-admin request, mute-watch raw update,
   bottom keyboard navigation.
 - Real Telegram run still happens on Railway after redeploy.
+
+
+## UI update (v3.0) — bottom keyboard only (no inline buttons)
+
+- Every inline button / callback is gone. All menus are driven by the **bottom reply keyboard**.
+- The keyboard changes with the screen:
+  - **Main**: HELP / MENU · VC JOIN · VC LEAVE · SCREEN SHARE · SCREEN OFF · MUSIC/FIGHT/HOT/CLEAR ·
+    MUTE / UNMUTE · ACCOUNTS · STATUS · VOICE ENGINE · MUTE BYPASS
+  - **ACCOUNTS**: each account (🟢/🔴 name) · ADD ACCOUNT · MUTE BYPASS · REFRESH · MENU
+  - **Account**: VC JOIN · SCREEN SHARE · MUTE BYPASS · TOGGLE MUTE · LOGOUT · ACCOUNTS
+  - **MUTE BYPASS**: Account hide · Speaker track · Auto-Unmute · Relay via · Apply hide now · BACK
+  - **VOICE ENGINE**: 🎙 VOICE / 🎼 TONE / 🌀 EFFECTS tabs · one button per setting with its live value ·
+    🛡 Limiter · 🎯 PRESETS · MENU
+  - **Setting**: ➖ LESS / ➕ MORE (one step) · ✏️ SET EXACT (send a number) · BACK · PRESETS
+  - **Prompts** (add account / VC JOIN target / SET EXACT): ❌ CANCEL
+- Voice engine stays exactly the fight_v9 PRO engine (Audio Studio):
+  EQ/clarity, denoise, auto loudness, compressor, volume, overdrive, echo, reverb,
+  stereo width, limiter + presets (clear / loud / extreme / MAX / bass / hall / flat).
+- LOGOUT asks for confirmation (✅ YES, LOGOUT / ❌ NO).
+- The previous panel message is removed when the next screen is sent, so the chat stays clean.
