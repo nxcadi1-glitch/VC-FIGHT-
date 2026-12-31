@@ -1,5 +1,8 @@
 telethon>=1.36.0
-pytgcalls>=2.2.0
+# IMPORTANT: the PyTgCalls library is published on PyPI as "py-tgcalls" (with hyphen).
+# The package named "pytgcalls" is a legacy v1 package (max 2.1.0) that has no PyTgCalls class.
+py-tgcalls==2.3.3
+ntgcalls>=2.2.5,<3.0.0
 numpy>=1.26.0
 python-dotenv>=1.0.0
 Pillow>=10.0.0
