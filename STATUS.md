@@ -1,12 +1,4 @@
 # STATUS — newulimate (TOXIC RELAY, Railway)
-- ## 2027-01-01 — v1.5 professional UI maintenance
-  - Kept the v1.5 voice/audio processing implementation unchanged; no v3.0 voice engine or voice settings were imported.
-  - Refined the main control-center text while preserving the existing v1.5 buttons and action routing.
-  - Added per-operator bot-panel tracking: when a new bot reply/screen is shown, the previous tracked bot panel is deleted where Telegram permissions allow. User messages are not deleted.
-  - Callback-driven screens continue editing the same Telegram message to avoid creating duplicate panels.
-  - Verified Python syntax with `py_compile`. Live Telegram/VC behavior still requires deployment testing with the user's credentials and accounts.
-
-# STATUS — newulimate (TOXIC RELAY, Railway)
 - ## 2026-12-31 — v1.5  (slash commands removed, UI-button-only)
   - `controller` now returns right after `/start` (which opens the button menu) — every `/xxx`
     command is dead. `SetBotCommandsRequest(commands=[])` clears the "/" command list.

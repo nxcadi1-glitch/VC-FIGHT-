@@ -169,7 +169,7 @@ def fancy_html(text):
     return "".join(out)
 
 
-# ---- UI: bottom reply keyboard + inline button menus (NO slash commands) ----
+# ---- UI: bottom reply keyboard only (NO inline buttons / NO slash commands) ----
 NAV_BUTTONS = [
     [("🚀 HELP / MENU",)],
     [("🟢 VC JOIN",), ("🔴 VC LEAVE",)],
@@ -200,28 +200,74 @@ _NAV_MAP = {
 
 # (chat_id, user_id) -> {"kind": "vjoin"|"addname"|"addphone"|"addotp"|"add2fa", ...}
 ui_pending = {}
-
-# Keep only the latest bot UI/status message per operator in each chat.
-# When the next screen/result is sent, the previous bot panel is removed.
-ui_last_message = {}
-
-
-def _ui_message_key(event):
-    return (getattr(event, "chat_id", None), getattr(event, "sender_id", None))
+# Reply-keyboard routing for every formerly-inline control.
+_reply_actions = {}
+_last_bot_message = {}
 
 
-async def _ui_track_message(event, message):
-    key = _ui_message_key(event)
-    previous = ui_last_message.get(key)
-    previous_id = getattr(previous, "id", None) if previous is not None else None
-    message_id = getattr(message, "id", None) if message is not None else None
-    if previous is not None and previous_id != message_id:
-        try:
-            await previous.delete()
-        except Exception:
-            pass
-    if message is not None:
-        ui_last_message[key] = message
+def _norm_button_text(value):
+    value = _de_fancy(value or "").lower()
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _inline_rows_to_reply(rows, event=None):
+    """Convert Telethon inline-button rows into a persistent reply keyboard."""
+    from telethon.tl import types as _tl
+    converted = []
+    actions = {}
+    for row in rows or []:
+        out_row = []
+        for item in row:
+            raw = getattr(item, "button", None) or item
+            label = getattr(item, "text", None) or getattr(raw, "text", None)
+            data = getattr(item, "data", None) or getattr(raw, "data", None)
+            if label is None:
+                continue
+            label = str(label)
+            button = _kb_button(label)
+            if button is not None:
+                out_row.append(button)
+            if data is not None:
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8", "ignore")
+                actions[_norm_button_text(label)] = str(data)
+        if out_row:
+            converted.append(_tl.KeyboardButtonRow(out_row))
+    if event is not None:
+        key = (event.chat_id, event.sender_id)
+        _reply_actions[key] = actions
+    try:
+        return _tl.ReplyKeyboardMarkup(rows=converted, resize=True, single_use=False,
+                                       selective=False, persistent=True)
+    except TypeError:
+        return _tl.ReplyKeyboardMarkup(rows=converted, resize=True, single_use=False,
+                                       selective=False)
+
+
+class _ReplyActionEvent:
+    """Adapts a reply-keyboard text press to the existing callback handlers."""
+    def __init__(self, source, data):
+        self.source = source
+        self.data = data.encode() if isinstance(data, str) else data
+        self.chat_id = source.chat_id
+        self.sender_id = source.sender_id
+        self.message = source.message
+        self.client = source.client
+
+    async def edit(self, text, buttons=None, parse_mode=None, **kwargs):
+        return await _ereply(self.source, text, buttons=buttons, parse_mode=parse_mode, **kwargs)
+
+    async def answer(self, *args, **kwargs):
+        return None
+
+    async def delete(self):
+        key = (self.chat_id, self.sender_id)
+        mid = _last_bot_message.pop(key, None)
+        if mid:
+            try:
+                await self.client.delete_messages(self.chat_id, [mid])
+            except Exception:
+                pass
 
 
 def _kb_button(label):
@@ -258,29 +304,30 @@ def _main_keyboard():
 
 
 async def _ereply(event, text, **kw):
-    """Reply with fancy font + bottom keyboard attached (unless inline buttons are used)."""
+    """Send a clean bot response and keep every control on the bottom keyboard."""
     try:
         text = fancy_html(text)
     except Exception:
         pass
-    if "buttons" not in kw:
+    buttons = kw.get("buttons")
+    if isinstance(buttons, (list, tuple)):
+        kw["buttons"] = _inline_rows_to_reply(buttons, event)
+    elif buttons is None:
+        kw["buttons"] = _main_keyboard()
+        _reply_actions[(event.chat_id, event.sender_id)] = {}
+    key = (event.chat_id, event.sender_id)
+    previous = _last_bot_message.get(key)
+    if previous:
         try:
-            kw["buttons"] = _main_keyboard()
+            await event.client.delete_messages(event.chat_id, [previous])
         except Exception:
             pass
-    # Remove the previous bot panel/result for this operator before showing
-    # the next screen. User messages are never deleted.
-    key = _ui_message_key(event)
-    previous = ui_last_message.get(key)
-    if previous is not None:
-        try:
-            await previous.delete()
-        except Exception:
-            pass
-        ui_last_message.pop(key, None)
-    message = await event.reply(text, **kw)
-    ui_last_message[key] = message
-    return message
+    sent = await event.reply(text, **kw)
+    try:
+        _last_bot_message[key] = sent.id
+    except Exception:
+        pass
+    return sent
 
 
 def _nav_key(raw):
@@ -311,7 +358,7 @@ def _apply_preset(kind):
 
 
 # ============================================================
-# BUTTON UI — main menu / accounts / login / controls
+# BUTTON UI — main menu / accounts / login / controls (reply keyboard only)
 # ============================================================
 
 def _btn(label, data):
@@ -325,14 +372,10 @@ def _cancel_row(data="ui:cancel"):
 def _ui_main_text():
     relays = sum(len(t) for acc in accounts.values() for t in acc.relay_targets.values())
     return (
-        "🎙️ <b>TOXIC RELAY</b>  ·  <b>CONTROL CENTER</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 <b>Accounts</b>  {len(accounts)}     "
-        f"🎧 <b>Active relays</b>  {relays}\n"
-        f"🎚️ <b>Mode</b>  {str(fx.get('mode', 'normal')).upper()}     "
-        f"🔊 <b>Volume</b>  {fx['volume']:g}\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "Select an action below. Screens update in place and older bot panels are cleared automatically."
+        "🎙️ <b>TOXIC RELAY — MAX LOUD</b>\n\n"
+        f"👤 Accounts: <b>{len(accounts)}</b>   🎧 Relays: <b>{relays}</b>\n"
+        f"🎵 Mode: <b>{str(fx.get('mode', 'normal')).upper()}</b>   🔊 Vol: <b>{fx['volume']:g}</b>\n\n"
+        "Neeche ke buttons se sab kuch control hota hai — koi command type karne ki zaroorat nahi."
     )
 
 
@@ -590,9 +633,6 @@ async def ui_callback(event, raw):
     async def show(text, kb, toast=None):
         try:
             await event.edit(fancy_html(text), buttons=kb, parse_mode="html")
-            # Callback screens edit the same Telegram message; track it so a
-            # later reply can clean it up instead of leaving stale panels.
-            await _ui_track_message(event, event.message)
         except Exception:
             pass
         try:
@@ -808,6 +848,16 @@ async def nav_handler(event):
     uid = event.sender_id
     key = (chat_id, uid)
     txt = _de_fancy(raw).strip()
+
+    # Route dynamically generated reply-keyboard buttons to their original actions.
+    action = _reply_actions.get(key, {}).get(_norm_button_text(raw))
+    if action:
+        adapter = _ReplyActionEvent(event, action)
+        if action.startswith("ui:"):
+            await ui_callback(adapter, action)
+        elif action.startswith(("fx:", "fxt:")) or action in ("fx_noop", "fx_refresh", "fx_reset", "fx_close"):
+            await fx_callback(adapter)
+        return
 
     pend = ui_pending.get(key)
     if pend:
@@ -4502,10 +4552,15 @@ async def main():
                     return
                 me = await bot.get_me()
                 if me.id in list(event.user_ids or []):
-                    await bot.send_message(
-                        event.chat_id, fancy_html(_ui_main_text()),
-                        parse_mode="html", buttons=_ui_main_kb()
-                    )
+                    # Initial menu also uses the persistent bottom reply keyboard.
+                    class _ChatStartEvent:
+                        chat_id = event.chat_id
+                        sender_id = me.id
+                        client = bot
+                        async def reply(self, message, **kwargs):
+                            return await bot.send_message(event.chat_id, message, **kwargs)
+                    await _ereply(_ChatStartEvent(), _ui_main_text(),
+                                  parse_mode="html", buttons=_ui_main_kb())
             except Exception as e:
                 print(f"❌ _on_chat_action err: {type(e).__name__}: {e}", flush=True)
     except Exception:
