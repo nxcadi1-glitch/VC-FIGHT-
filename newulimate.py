@@ -226,7 +226,10 @@ def _inline_rows_to_reply(rows, event=None):
             if label is None:
                 continue
             label = str(label)
-            out_row.append(_tl.KeyboardButton(text=fstr(label)))
+            # Use Telethon's public Button.text factory; KeyboardButton itself is
+            # an abstract TL constructor in newer Telethon builds.
+            from telethon import Button as _Button
+            out_row.append(_Button.text(fstr(label)).button)
             if data is not None:
                 if isinstance(data, bytes):
                     data = data.decode("utf-8", "ignore")
@@ -268,15 +271,12 @@ class _ReplyActionEvent:
 
 
 def _kb_button(label):
-    from telethon.tl import types as _tl
-    txt = fstr(label)
+    """Create a real Telethon reply-keyboard button via its public factory."""
     try:
-        return _tl.KeyboardButton(txt, _tl.ButtonTypeDefault())
+        from telethon import Button as _Button
+        return _Button.text(fstr(label)).button
     except Exception:
-        try:
-            return _tl.KeyboardButton(txt)
-        except Exception:
-            return None
+        return None
 
 
 def _main_keyboard():
