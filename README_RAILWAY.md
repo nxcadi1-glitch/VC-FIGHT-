@@ -49,43 +49,9 @@
    `🗄️ storage: MongoDB toxic_relay · limit_bypass=ON`
    `🩺 health server listening on :8080`
    `🟢 Bot ready! Accounts: N`
-6. Login userbot accounts from the bot UI: send `/start` → **👤 ACCOUNTS** → **➕ ADD ACCOUNT** → send name → phone (with country code) → the code Telegram sends → 2FA password if the account has one.
+6. Login userbot accounts once via bot: `/login <name>` → `/phone +91...` → `/otp 12345` → `/2fa <pass>`.
    Session string goes straight into MongoDB, so it survives redeploys.
-7. Use: **🎙️ VC JOIN** → pick account → send target chat id. Everything else is on the button menu (**🎛️ FX PANEL**, modes, mute, screen share, status).
-
-
-## UI update (v1.3) — bottom keyboard + fancy font
-
-- Bottom persistent reply keyboard (ReplyKeyboardMarkup, resize + persistent), shown in DM and in groups:
-  `🚀 HELP / MENU` · `🟢 VC JOIN` / `🔴 VC LEAVE` · `🖥️ SCREEN SHARE` / `🌓 SCREEN OFF` ·
-  `🎵 MUSIC MODE` / `⚔️ FIGHT MODE` · `🔥 HOT MODE` / `✨ CLEAR LOUD` ·
-  `🔇 MUTE` / `🔊 UNMUTE` · `👤 ACCOUNTS` / `📊 STATUS` · `🎛️ CONTROL PANEL`
-- Every bot reply re-attaches the keyboard (helper `_ereply`), so it also appears in groups.
-  When the bot is added to a group, it posts the menu + keyboard (`ChatAction` handler).
-- Button actions:
-  - `🟢 VC JOIN` -> choose account (inline picker if more than one) -> send the target chat id -> relay starts.
-  - `🔴 VC LEAVE` -> relay off in the current chat.
-  - `🖥️ SCREEN SHARE` / `🌓 SCREEN OFF` -> start/stop screenshare (also `/screen [account]`, `/screenoff`).
-  - `🎵 / ⚔️ / 🔥 / ✨` -> same as `/music`, `/fight`, `/hot`, `/cleanloud`.
-  - `🔇 / 🔊` -> mute/unmute all accounts. `👤 ACCOUNTS` -> `/accounts`. `📊 STATUS` -> `/status`.
-  - `🎛️ CONTROL PANEL` -> FX panel with inline buttons.
-  - `/cancel` -> abort a pending VC JOIN prompt.
-- Fancy UI font on ALL bot text (messages, menu, FX panel, inline button labels, toasts):
-  uppercase -> math bold, lowercase -> small caps, digits -> bold digits (style of the sample font).
-  HTML tags, `&lt;` entities and URLs are not touched; incoming text is normalised back, so
-  fancy-copied commands and bottom-keyboard button texts still work.
-
-### Group usage (important)
-
-Telegram Privacy Mode is enabled by default for bots: in groups a bot only receives commands
-and replies. Bottom-keyboard button presses are plain text, so to make them work in a group
-do ONE of these:
-
-1. Make the bot an **admin** in the group (bots that are admins receive all messages), or
-2. BotFather -> `/setprivacy` -> select the bot -> **Disable** (then remove and re-add the bot
-   to the group for the change to take effect).
-
-Then send `/start` (or any command) in the group — the bottom keyboard appears.
+7. Use: `/relay <account> <target>` then `/fx` panel / `/fight` / `/hot` / `/volume 400000`.
 
 ## Command prefix
 
@@ -96,42 +62,3 @@ Then send `/start` (or any command) in the group — the bottom keyboard appears
 
 - `/db` shows whether MongoDB is actually connected.
 - Environment variables are read from Railway Variables, `load_dotenv()` is only for local runs.
-
-## v1.4 — startup hang fix (2026-12-31)
-
-Symptom: Railway log stops right after `🚀 Starting TOXIC RELAY bot...` (no error, service stays "Active").
-
-Fixes:
-- `Account.start()` no longer calls `user.start()` (which waits for a phone number on stdin
-  when a stored session is invalid -> hangs forever in a container). It now connects,
-  checks `is_user_authorized()`, and raises a clear error if the session is dead.
-- The bot itself starts FIRST with a 60s timeout and 3 retries; userbot accounts are loaded
-  afterwards in the background.
-- `SetBotCommandsRequest` is wrapped in a 20s timeout (failure is non-fatal).
-- New `_bot_connection_watchdog()`: pings Telegram every 60s; after 3 failed pings it exits
-  with code 1 so Railway restarts the container.
-- Startup now logs every step: mongo, health server, DNS check, bot attempt, connected, ready.
-- Fixed `_ereply()` recursive call (was calling itself -> RecursionError on every reply).
-
-
-## UI update (v1.5) — slash commands removed, everything is buttons
-
-- **All slash commands are disabled.** `/login`, `/phone`, `/otp`, `/2fa`, `/relay`, `/fx`, `/accounts`, `/logout`, `/mute`, … do nothing now.
-  Only `/start` still works (Telegram's Start button sends it) and it opens the button menu.
-- The `/` command list is cleared (`SetBotCommandsRequest(commands=[])`), so the bot's "/" menu appears empty.
-- Inline button main menu (sent by `🚀 HELP / MENU` on the bottom keyboard, or `/start`):
-  - 🎙️ VC JOIN · 🔴 VC LEAVE
-  - 🖥️ SCREEN SHARE · 🌓 SCREEN OFF
-  - 🎵 MUSIC · ⚔️ FIGHT · 🔥 HOT · ✨ CLEAR
-  - 🔇 MUTE · 🔊 UNMUTE
-  - 👤 ACCOUNTS · 🎛️ FX PANEL
-  - 📊 STATUS · 🔄 REFRESH
-- **ACCOUNTS** page: one button per account (🟢/🔴 name). Tap an account → its own controls
-  (VC JOIN / SCREEN SHARE / TOGGLE MUTE / LOGOUT). **➕ ADD ACCOUNT** starts the login wizard:
-  - Step 1/4 — send the account name
-  - Step 2/4 — send the phone number with country code (`+91…`)
-  - Step 3/4 — send the login code
-  - Step 4/4 — 2FA password (only if that account has 2FA on)
-  Every step has a ❌ CANCEL button; nothing is typed as a command, just plain text when the bot asks.
-- The persistent bottom reply keyboard is unchanged and still works (it opens the same inline menus).
-- Sessions/sudo storage, audio FX, screen share and relay logic are untouched from v1.4.
