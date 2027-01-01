@@ -193,7 +193,7 @@ _NAV_MAP = {
     "clear loud": "clear", "clear": "clear",
     "mute": "mute",
     "unmute": "unmute",
-    "accounts": "accounts",
+    "accounts": "accounts", "add account": "acc_add",
     "status": "status",
     "control panel": "panel", "panel": "panel", "control": "panel",
 }
@@ -207,41 +207,36 @@ _last_bot_message = {}
 
 def _norm_button_text(value):
     value = _de_fancy(value or "").lower()
+    value = value.replace("\ufe0f", "").replace("\u200d", "")
     return re.sub(r"\s+", " ", value).strip()
 
 
 def _inline_rows_to_reply(rows, event=None):
-    """Convert Telethon inline-button rows into a persistent reply keyboard."""
+    """Convert every legacy inline-button row to a reply keyboard and retain its action."""
     from telethon.tl import types as _tl
-    converted = []
-    actions = {}
+    converted, actions = [], {}
     for row in rows or []:
         out_row = []
         for item in row:
+            # Telethon Button.inline returns a Button wrapper around a TL callback button.
             raw = getattr(item, "button", None) or item
-            label = getattr(item, "text", None) or getattr(raw, "text", None)
-            data = getattr(item, "data", None) or getattr(raw, "data", None)
+            label = (getattr(item, "text", None) or getattr(raw, "text", None)
+                     or getattr(item, "label", None))
+            data = (getattr(item, "data", None) or getattr(raw, "data", None))
             if label is None:
                 continue
             label = str(label)
-            button = _kb_button(label)
-            if button is not None:
-                out_row.append(button)
+            out_row.append(_tl.KeyboardButton(text=fstr(label)))
             if data is not None:
                 if isinstance(data, bytes):
                     data = data.decode("utf-8", "ignore")
                 actions[_norm_button_text(label)] = str(data)
         if out_row:
-            converted.append(_tl.KeyboardButtonRow(out_row))
+            converted.append(_tl.KeyboardButtonRow(buttons=out_row))
     if event is not None:
-        key = (event.chat_id, event.sender_id)
-        _reply_actions[key] = actions
-    try:
-        return _tl.ReplyKeyboardMarkup(rows=converted, resize=True, single_use=False,
-                                       selective=False, persistent=True)
-    except TypeError:
-        return _tl.ReplyKeyboardMarkup(rows=converted, resize=True, single_use=False,
-                                       selective=False)
+        _reply_actions[(event.chat_id, event.sender_id)] = actions
+    return _tl.ReplyKeyboardMarkup(rows=converted, resize=True, single_use=False,
+                                   selective=False, persistent=True)
 
 
 class _ReplyActionEvent:
@@ -255,6 +250,8 @@ class _ReplyActionEvent:
         self.client = source.client
 
     async def edit(self, text, buttons=None, parse_mode=None, **kwargs):
+        # Reply-keyboard buttons cannot edit a message; replace the previous bot
+        # response with a fresh one while preserving the existing callback flow.
         return await _ereply(self.source, text, buttons=buttons, parse_mode=parse_mode, **kwargs)
 
     async def answer(self, *args, **kwargs):
@@ -1018,6 +1015,10 @@ async def nav_handler(event):
 
     if act == "accounts":
         await _ereply(event, _ui_accounts_text(), buttons=_ui_accounts_kb(), parse_mode="html")
+        return
+
+    if act == "acc_add":
+        await _ui_add_prompt_name(event)
         return
 
     if act == "status":
