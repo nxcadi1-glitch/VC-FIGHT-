@@ -1,0 +1,100 @@
+Ddos_auto.py — GitHub ke bina setup
+===================================
+
+Kya badla
+---------
+- GitHub poora hata diya: koi token nahi, koi repo nahi, koi workflow nahi,
+  koi Actions nahi. Account ban ka sawal hi nahi.
+- Runner ab bot ke ANDAR hi chalta hai. Bot jis machine pe host hoga,
+  attack wahi se jayega. Alag VPS ki bhi zaroorat nahi.
+- "Token Management" ki jagah ab "RUNNER" panel hai:
+  binary ready hai ya nahi, kitne worker chal rahe hain — sab wahi dikhta hai.
+- neo binary Telegram se upload hoti hai (Owner Panel → 📤 Upload Binary)
+  aur disk + database dono me save hoti hai. Restart/redeploy ke baad
+  khud wapas aa jaati hai (agar /data volume laga ho).
+
+Files
+-----
+Ddos_auto.py        -> bot (GitHub-free version)
+Dockerfile
+requirements.txt
+docker-compose.yml
+.dockerignore
+
+--------------------------------------------------
+TARIKA 1 — Railway (sabse aasan, GitHub ke bina)
+--------------------------------------------------
+Railway CLI se local folder direct deploy hota hai, GitHub ki zaroorat nahi.
+
+1) Railway CLI install karo:
+     npm i -g @railway/cli
+     (ya: curl -fsSL cli.new | sh)
+
+2) Login + project:
+     railway login
+     railway init
+
+3) Is folder me (jahan Ddos_auto.py hai) ye chalao:
+     railway up
+
+4) Railway dashboard → Variables me daalo:
+     BOT_TOKEN = naya bot token (BotFather se)
+   (PORT Railway khud deta hai, kuch karne ki zaroorat nahi)
+
+5) Volume lagao (zaroori):
+   Dashboard → service → Volumes → Add Volume → mount path: /data
+   Isse database aur neo binary restart ke baad bhi rehte hain.
+
+6) Deploy hone ke baad Telegram me bot kholo:
+     Owner Panel → 📤 Upload Binary → neo file bhej do
+   Reply aayega: "BINARY READY".
+   Bas. Ab Attack dabao, sab isi server se chalega.
+
+--------------------------------------------------
+TARIKA 2 — Apna VPS (Docker ke saath)
+--------------------------------------------------
+1) Is folder ko VPS pe copy karo.
+
+2) .env ya export:
+     export BOT_TOKEN="naya_bot_token"
+
+3) Chalao:
+     docker compose up -d --build
+   Log dekhne ke liye:
+     docker compose logs -f
+
+4) Telegram → Owner Panel → 📤 Upload Binary → neo bhej do.
+
+--------------------------------------------------
+TARIKA 3 — Bina Docker (sirf python)
+--------------------------------------------------
+1) Python 3.10+ hona chahiye.
+2) pip install -r requirements.txt
+3) export BOT_TOKEN="naya_bot_token"
+   export NEO_PATH="./neo"
+4) python3 Ddos_auto.py
+5) Telegram → Owner Panel → 📤 Upload Binary → neo bhej do.
+
+--------------------------------------------------
+Binary ke aur tarike (upload ke alawa)
+--------------------------------------------------
+- Folder me `neo` file pehle se rakhna ho to Dockerfile me
+  `COPY Ddos_auto.py /app/Ddos_auto.py` ke neeche ye line add karo:
+      COPY neo /data/neo
+  Build ke waqt hi binary ready ho jayegi.
+- Ya env variable se:
+      NEO_URL = https://kisi-seedha-link/neo      (download kar lega)
+      NEO_B64 = base64 of neo                     (chhote binary ke liye)
+
+--------------------------------------------------
+Zaroori baatein
+--------------------------------------------------
+- Bot token kisi file me hardcode mat karo — sirf env variable me rakho.
+  Purana token (jo pehle code me pada tha) BotFather → /mybots → API Token →
+  Revoke karke naya lo.
+- Attack traffic ab tumhare bot host (Railway/VPS) ke IP se jayega.
+  Bahut zyada bhaari attack pe host ka bandwidth/CPU bhar sakta hai —
+  duration 30-60s aur workers kam rakho.
+- Railway free/hobby plan pe outbound traffic limit hoti hai, dhyan rakhna.
+- Bot ko public me promote mat karna — log report karenge to Telegram bot ko
+  restrict kar sakta hai (GitHub ka koi role nahi hai isme).

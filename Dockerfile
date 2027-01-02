@@ -1,21 +1,21 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg \
-        ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    TZ=UTC \
+    NEO_PATH=/data/neo
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --upgrade pip setuptools wheel \
-    && pip install --prefer-binary -r requirements.txt \
-    && python -c "from pytgcalls import PyTgCalls; from pytgcalls import filters; from pytgcalls.types import Device, Direction, ExternalMedia, MediaStream, RecordStream, StreamFrames; from pytgcalls.types.raw import AudioParameters; from ntgcalls import MediaSource; print('deps OK')"
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY . .
+COPY Ddos_auto.py /app/Ddos_auto.py
 
-CMD ["python", "newulimate.py"]
+RUN mkdir -p /data
+VOLUME ["/data"]
+
+WORKDIR /data
+
+CMD ["python", "/app/Ddos_auto.py"]
