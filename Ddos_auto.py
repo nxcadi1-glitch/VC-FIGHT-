@@ -39,7 +39,18 @@ WORKER_TOKEN = os.environ.get("WORKER_TOKEN") or hashlib.sha256(
 WORKER_ONLINE_WINDOW = 25   # sec
 
 NEO_PATH = os.environ.get("NEO_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "neo"))
-ADMIN_IDS = [8858960536, 8874685867]
+def _load_admin_ids():
+    """Owner/Admin IDs: hosting Variables se padho (OWNER_ID ya ADMIN_IDS, comma separated).
+    Variable na mile to neeche wale default IDs use honge."""
+    raw = (os.environ.get("OWNER_ID") or os.environ.get("ADMIN_IDS") or "").strip()
+    ids = []
+    for part in raw.replace(";", ",").split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.append(int(part))
+    return ids or [8858960536, 8874685867]
+
+ADMIN_IDS = _load_admin_ids()
 DB_PATH = os.environ.get("DB_PATH", "bot_database.db")
 
 
