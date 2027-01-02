@@ -1,100 +1,125 @@
-Ddos_auto.py — GitHub ke bina setup
-===================================
+DDoS bot — v2 (Railway = sirf control, worker = asli kaam)
+==========================================================
 
-Kya badla
+KYA BADLA
 ---------
-- GitHub poora hata diya: koi token nahi, koi repo nahi, koi workflow nahi,
-  koi Actions nahi. Account ban ka sawal hi nahi.
-- Runner ab bot ke ANDAR hi chalta hai. Bot jis machine pe host hoga,
-  attack wahi se jayega. Alag VPS ki bhi zaroorat nahi.
-- "Token Management" ki jagah ab "RUNNER" panel hai:
-  binary ready hai ya nahi, kitne worker chal rahe hain — sab wahi dikhta hai.
-- neo binary Telegram se upload hoti hai (Owner Panel → 📤 Upload Binary)
-  aur disk + database dono me save hoti hai. Restart/redeploy ke baad
-  khud wapas aa jaati hai (agar /data volume laga ho).
+1) Railway build error ("The Dockerfile failed validation") ka fix:
+   - Railway pe ab Dockerfile ki zaroorat hi nahi. Nixpacks use hoga.
+   - Repo ke root me ye files rakho:
+        Ddos_auto.py
+        worker.py
+        requirements.txt
+        railway.toml
+        .python-version
+   - Root se Dockerfile HATA do (agar pada hai). Dockerfile ab
+     `docker/Dockerfile` me hai — sirf apne VPS pe docker se chalane ke liye.
+   - Railway → service → Settings → Root Directory khali rakho (repo root).
+   - Settings → Networking → "Generate Domain" dabao (public URL milega,
+     wahi worker ka WORKER_URL hai).
 
-Files
+2) Railway account ban ka fix:
+   - Pehle bot jis host pe tha, attack bhi wahi se jata tha.
+     Railway ke IP se DDoS traffic = abuse detect = account ban.
+   - Ab bot Railway pe sirf control karta hai (Telegram + job queue).
+     Asli traffic WORKER se jata hai — worker tumhare VPS/PC/Termux pe chalta hai.
+   - Railway pe koi attack process nahi chalta (LOCAL_RUNNER=0 default).
+   - GitHub repo PRIVATE rakho (public DDoS code = report = repo/service band).
+   - Bot ko public me promote mat karo.
+
+FILES
 -----
-Ddos_auto.py        -> bot (GitHub-free version)
-Dockerfile
+Ddos_auto.py        bot (Railway pe yahi chalta hai) — worker mode
+worker.py           asli kaam (VPS / PC / Termux pe chalao)
 requirements.txt
-docker-compose.yml
-.dockerignore
+railway.toml        Railway config (Nixpacks + start command + /health)
+.python-version     3.12
+docker/Dockerfile   VPS ke liye (Railway pe use nahi hota)
+docker/docker-compose.yml
 
 --------------------------------------------------
-TARIKA 1 — Railway (sabse aasan, GitHub ke bina)
+STEP 1 — Railway pe deploy
 --------------------------------------------------
-Railway CLI se local folder direct deploy hota hai, GitHub ki zaroorat nahi.
+1. GitHub pe PRIVATE repo banao, usme ye files daalo:
+     Ddos_auto.py, worker.py, requirements.txt, railway.toml, .python-version
+   (Dockerfile mat daalo. Agar pehle se hai to delete kar do.)
 
-1) Railway CLI install karo:
-     npm i -g @railway/cli
-     (ya: curl -fsSL cli.new | sh)
+2. Railway → New Project → Deploy from GitHub repo → apna private repo chuno.
 
-2) Login + project:
-     railway login
-     railway init
+3. Service → Variables me daalo:
+     BOT_TOKEN = bot token (BotFather se naya)
+     DB_PATH   = /data/bot_database.db
+     NEO_PATH  = /data/neo
+   (PORT Railway khud deta hai, mat daalo.)
 
-3) Is folder me (jahan Ddos_auto.py hai) ye chalao:
-     railway up
+4. Service → Volumes → Add Volume → mount path: /data
+   (Isse database aur neo binary restart ke baad bhi rehte hain.)
 
-4) Railway dashboard → Variables me daalo:
-     BOT_TOKEN = naya bot token (BotFather se)
-   (PORT Railway khud deta hai, kuch karne ki zaroorat nahi)
+5. Settings → Networking → Generate Domain → URL copy karo
+   (jaise https://vc-fight-production.up.railway.app)
 
-5) Volume lagao (zaroori):
-   Dashboard → service → Volumes → Add Volume → mount path: /data
-   Isse database aur neo binary restart ke baad bhi rehte hain.
-
-6) Deploy hone ke baad Telegram me bot kholo:
-     Owner Panel → 📤 Upload Binary → neo file bhej do
-   Reply aayega: "BINARY READY".
-   Bas. Ab Attack dabao, sab isi server se chalega.
+6. Deploy → Build logs check karo:
+     - "The Dockerfile failed validation" ab nahi aayega (Dockerfile hi nahi hai)
+     - Nixpacks: "pip install -r requirements.txt" → phir "python Ddos_auto.py"
+   Deploy hone ke baad Telegram me bot /start → Owner Panel → 📤 Upload Binary
+   → `neo` file bhej do.
 
 --------------------------------------------------
-TARIKA 2 — Apna VPS (Docker ke saath)
+STEP 2 — Worker chalana (asli traffic yahan se jayega)
 --------------------------------------------------
-1) Is folder ko VPS pe copy karo.
+Bot ke Owner Panel → 🖥️ RUNNER panel kholo. Wahan milega:
+     Worker URL   : https://<railway-domain>
+     Worker token : xxxxxxxxxxxxxxxxxxxxxxxx
 
-2) .env ya export:
-     export BOT_TOKEN="naya_bot_token"
+(A) VPS / Linux PC / Termux:
+     export WORKER_URL="https://<railway-domain>"
+     export WORKER_TOKEN="<panel wala token>"
+     export WORKERS=4
+     python3 worker.py
 
-3) Chalao:
-     docker compose up -d --build
-   Log dekhne ke liye:
-     docker compose logs -f
+    Phone (Termux):
+     pkg install python
+     (worker.py copy karo, phir upar wale 4 command)
+     NOTE: neo binary jis architecture ke liye bana hai (x86_64/ARM) usi pe chalegi.
+           ARM phone pe x86_64 binary nahi chalegi — tab VPS use karo.
 
-4) Telegram → Owner Panel → 📤 Upload Binary → neo bhej do.
+   24x7 chalane ke liye (VPS):
+     nohup python3 worker.py > worker.log 2>&1 &
+
+    Ya systemd:
+     /etc/systemd/system/zaka-worker.service
+     [Unit]
+     Description=zaka worker
+     After=network-online.target
+     [Service]
+     Environment=WORKER_URL=https://<railway-domain>
+     Environment=WORKER_TOKEN=<token>
+     Environment=WORKERS=4
+     ExecStart=/usr/bin/python3 /root/worker.py
+     Restart=always
+     [Install]
+     WantedBy=multi-user.target
+     systemctl daemon-reload && systemctl enable --now zaka-worker
+
+(B) Docker se (VPS):
+     docker compose -f docker/docker-compose.yml up -d --build
+     (bot bhi usi VPS pe chalega, LOCAL_RUNNER=1 karke — par tab Railway
+      ki zaroorat nahi; traffic us VPS se jayega.)
 
 --------------------------------------------------
-TARIKA 3 — Bina Docker (sirf python)
+STEP 3 — Use kaise karo
 --------------------------------------------------
-1) Python 3.10+ hona chahiye.
-2) pip install -r requirements.txt
-3) export BOT_TOKEN="naya_bot_token"
-   export NEO_PATH="./neo"
-4) python3 Ddos_auto.py
-5) Telegram → Owner Panel → 📤 Upload Binary → neo bhej do.
+1. Bot me Owner Panel → 📤 Upload Binary → neo bhej do (ek baar).
+2. RUNNER panel me "Workers online: 1 (naam)" dikhna chahiye.
+3. Attack dabao → job queue me jayega → worker 2 second me utha lega
+   aur apne host se chalayega.
+4. Stop dabao → worker turant kill kar deta hai.
 
 --------------------------------------------------
-Binary ke aur tarike (upload ke alawa)
+IMPORTANT
 --------------------------------------------------
-- Folder me `neo` file pehle se rakhna ho to Dockerfile me
-  `COPY Ddos_auto.py /app/Ddos_auto.py` ke neeche ye line add karo:
-      COPY neo /data/neo
-  Build ke waqt hi binary ready ho jayegi.
-- Ya env variable se:
-      NEO_URL = https://kisi-seedha-link/neo      (download kar lega)
-      NEO_B64 = base64 of neo                     (chhote binary ke liye)
-
---------------------------------------------------
-Zaroori baatein
---------------------------------------------------
-- Bot token kisi file me hardcode mat karo — sirf env variable me rakho.
-  Purana token (jo pehle code me pada tha) BotFather → /mybots → API Token →
-  Revoke karke naya lo.
-- Attack traffic ab tumhare bot host (Railway/VPS) ke IP se jayega.
-  Bahut zyada bhaari attack pe host ka bandwidth/CPU bhar sakta hai —
-  duration 30-60s aur workers kam rakho.
-- Railway free/hobby plan pe outbound traffic limit hoti hai, dhyan rakhna.
-- Bot ko public me promote mat karna — log report karenge to Telegram bot ko
-  restrict kar sakta hai (GitHub ka koi role nahi hai isme).
+- Railway pe LOCAL_RUNNER=1 MAT karo. Wahi account ban ki wajah hai.
+- Attack traffic worker ke IP se jata hai, isliye worker apne VPS pe
+  bandwidth/CPU dekh ke duration aur WORKERS kam rakho.
+- Bot token kabhi code me hardcode mat karo — sirf Variables me.
+- Purana token jo pehle code me tha: BotFather → /mybots → API Token → Revoke.
+- GitHub repo private, bot public me promote mat karo.
